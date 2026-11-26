@@ -18,6 +18,18 @@ module.exports = async function verifySlashCommands(page, notes) {
             currentEditor.focus();
         }, {body, cursor});
     };
+    const parent = '- [ ] Parent\n  - [x] Child';
+    const sibling = '- [ ] Next';
+    await reset(parent + '\n' + sibling, {line: 1, ch: 6});
+    await page.keyboard.press('Control+Shift+ArrowDown');
+    assert.equal(await page.evaluate(() => currentEditor.getValue()), '# Slash commands\n' + sibling + '\n' + parent);
+    assert.deepEqual(await page.evaluate(() => currentEditor.getCursor()), {line: 2, ch: 6});
+    await page.keyboard.press('Control+Shift+ArrowUp');
+    assert.equal(await page.evaluate(() => currentEditor.getLine(1)), '- [ ] Parent');
+    await page.keyboard.press('Control+z');
+    await page.evaluate(async () => { await syncCurrentFile(); await syncFilesWithServer(); });
+    assert.equal(await fs.readFile(path.join(notes, 'Slash commands.md'), 'utf8'), sibling + '\n' + parent);
+
     const menu = page.locator('.CodeMirror-hints');
     const table = '|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |';
     await reset();

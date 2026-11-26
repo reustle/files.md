@@ -392,6 +392,10 @@ function initEditor(el) {
 
     // Editor keybindings
     newEditor.addKeyMap({
+        'Shift-Cmd-Up': cm => moveTaskItem(cm, -1),
+        'Shift-Cmd-Down': cm => moveTaskItem(cm, 1),
+        'Shift-Ctrl-Up': cm => moveTaskItem(cm, -1),
+        'Shift-Ctrl-Down': cm => moveTaskItem(cm, 1),
         'Esc': function (cm) {
             // show-hint temporarily removes its Escape binding while filtering
             // on the next animation frame. Dismiss slash commands immediately.
@@ -675,3 +679,55 @@ KatexRenderer.prototype.clear = function () {
 KatexRenderer.prototype.isReady = function () {
     return true;
 };
+
+const TASK_ITEM_RE = /^(\s*)[-*+] \[[ xX]\] /;
+
+// Move a checkbox item (with its nested lines) past its sibling
+function moveTaskItem(cm, dir) {
+    if (cm.getOption('readOnly') || cm.somethingSelected()) {
+        return CodeMirror.Pass;
+    }
+    const cur = cm.getCursor();
+    const m = cm.getLine(cur.line).match(TASK_ITEM_RE);
+    if (!m) {
+        return CodeMirror.Pass;
+    }
+    const indent = m[1].length;
+    const isChild = l => {
+        const text = cm.getLine(l);
+        return text.trim() !== '' && text.match(/^\s*/)[0].length > indent;
+    };
+    const isSibling = l => {
+        const sm = cm.getLine(l).match(TASK_ITEM_RE);
+        return sm && sm[1].length === indent;
+    };
+    const blockEnd = l => {
+        while (l < cm.lastLine() && isChild(l + 1)) l++;
+        return l;
+    };
+
+    const start = cur.line;
+    const end = blockEnd(start);
+    let first, mid, last;
+    if (dir < 0) {
+        let prev = start - 1;
+        while (prev >= 0 && isChild(prev)) prev--;
+        if (prev < 0 || !isSibling(prev)) {
+            return;
+        }
+        [first, mid, last] = [prev, start - 1, end];
+    } else {
+        if (end + 1 > cm.lastLine() || !isSibling(end + 1)) {
+            return;
+        }
+        [first, mid, last] = [start, end, blockEnd(end + 1)];
+    }
+
+    const upper = cm.getRange({line: first, ch: 0}, {line: mid, ch: cm.getLine(mid).length});
+    const lower = cm.getRange({line: mid + 1, ch: 0}, {line: last, ch: cm.getLine(last).length});
+    const newLine = dir < 0 ? first : cur.line + (last - mid);
+    cm.operation(() => {
+        cm.replaceRange(lower + '\n' + upper, {line: first, ch: 0}, {line: last, ch: cm.getLine(last).length});
+        cm.setCursor({line: newLine, ch: cur.ch});
+    });
+}
