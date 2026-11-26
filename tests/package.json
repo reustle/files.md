@@ -3,8 +3,9 @@
   "version": "1.0.0",
   "description": "E2E tests for text editor webapp",
   "scripts": {
-    "test": "node local-safety.cjs",
-    "test:safety": "node local-safety.cjs",
+    "test": "node --test note-core.test.cjs && node local-safety.cjs",
+    "test:unit": "node --test note-core.test.cjs",
+    "test:safety": "node --test note-core.test.cjs && node local-safety.cjs",
     "test:legacy": "playwright test",
     "test:legacy:headed": "playwright test --headed",
     "test:legacy:ui": "playwright test --ui",

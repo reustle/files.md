@@ -118,10 +118,13 @@ async function init() {
         // Cookies survive a port change, but localStorage does not. Discover
         // the real session instead of silently skipping the initial download.
         const notice = document.getElementById('connection-notice');
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
         try {
             const response = await fetch(`${API_URL}/session`, {
                 credentials: 'include',
                 cache: 'no-store',
+                signal: controller.signal,
             });
             if (!response.ok) throw new Error(`Session check failed: ${response.status}`);
             const session = await response.json();
@@ -138,7 +141,7 @@ async function init() {
             notice.textContent = 'Cannot connect to your notes folder. Cached notes are read-only until the connection is verified.';
             notice.hidden = false;
             logError('Session check failed:', error.message);
-        }
+        } finally { clearTimeout(timeout); }
     }
 
     const savedDirHandle = await getSavedRootDirHandle();
@@ -163,9 +166,12 @@ async function init() {
         if (hasSavedLocalDir) {
             setWorkspaceConnection('local');
             document.getElementById('connection-notice').hidden = true;
+            await recoverNativeMoves();
+            files = await loadLocalFiles(await getRootDirHandle());
         }
     } catch (error) {
         files = {};
+        setWorkspaceConnection(null);
         const notice = document.getElementById('connection-notice');
         notice.textContent = 'Cannot access the selected folder. Reopen it with the folder button to restore access. Editing is disabled.';
         notice.hidden = false;
@@ -316,30 +322,35 @@ async function newFile(parentDir) {
         ? (parentDir === '/' ? '/' : parentDir.replace(/\/$/, ''))
         : '/';
 
-    let filename = 'New file.md';
-    let num = 1;
-    while (getMemFile(joinPath(dirPath, filename)) !== null) {
-        log('file exists', joinPath(dirPath, filename));
-        filename = `New file (${num}).md`;
-        num++;
-    }
+    const path = await runNoteMutation('create', async () => {
+        requireWritableWorkspace();
+        let filename = 'New file.md';
+        let num = 1;
+        while (getMemFile(joinPath(dirPath, filename)) !== null || await exists(joinPath(dirPath, filename))) {
+            log('file exists', joinPath(dirPath, filename));
+            filename = `New file (${num}).md`;
+            num++;
+        }
 
-    const path = joinPath(dirPath, filename);
-    log('PATH', path);
-    let handle = await getFileHandle(path, true);
-    addMemFile(path, {
-        isFile: true,
-        content: '',
-        lastModified: 0,
-        handle: handle,
-        path: path,
-        imageUrl: null
+        const path = joinPath(dirPath, filename);
+        log('PATH', path);
+        let handle = await getFileHandle(path, true);
+        addMemFile(path, {
+            isFile: true,
+            content: '',
+            lastModified: 0,
+            handle: handle,
+            path: path,
+            imageUrl: null
+        });
+        return path;
     });
+    if (!path) return;
 
     log('Creating new file', path);
     await openFile(path);
     log('CURRENT path after new', currentEditor.path);
-    editor.setCursor({ line: 1, ch: 0 });
+    editor.setSelection({ line: 0, ch: 2 }, { line: 0, ch: editor.getLine(0).length });
     editor.focus();
 
     await renderSidebar();
@@ -359,20 +370,14 @@ async function newFolder() {
     }
     if (!allowWorkspaceAction()) return;
 
-    let finalFolderName = folderName;
-    let num = 1;
-    while (files[finalFolderName + '/']) {
-        finalFolderName = `${folderName} (${num})`;
-        num++;
-    }
-
-    const rootDirHandle = await getRootDirHandle();
-    await rootDirHandle.getDirectoryHandle(finalFolderName, { create: true });
-    files[finalFolderName + '/'] = {};
-
-    log('CREATED folder', finalFolderName);
-
-    await renderSidebar(finalFolderName);
+    await runNoteMutation('create-directory', async () => {
+        requireWritableWorkspace();
+        let finalFolderName = folderName;
+        let num = 1;
+        while (files[finalFolderName + '/']) finalFolderName = `${folderName} (${num++})`;
+        await createDir('/' + finalFolderName);
+        await renderSidebar(finalFolderName);
+    });
 }
 
 function isMetaKey(event) {
@@ -431,6 +436,7 @@ async function openDir() {
     }
     currentEditor = previousEditor;
 
+    await getNoteWorkspace().coordinator.idle();
     while (isLoadingLocalFiles || isSyncingFiles || isMessingWithCurrentEditor || isSaving) {
         await new Promise(resolve => setTimeout(resolve, 25));
     }
@@ -463,6 +469,14 @@ async function openDir() {
     }
 
     isMemFS = false;
+    try {
+        await recoverNativeMoves();
+        files = await loadLocalFiles(await getRootDirHandle());
+    } catch (error) {
+        setWorkspaceConnection(null);
+        showToast('Could not recover the selected folder. Reopen it to retry: ' + error.message);
+        return;
+    }
     updateWorkspaceLabel(dirHandle.name);
     document.getElementById('connection-notice').hidden = true;
     renderSidebar();
@@ -495,7 +509,8 @@ function toHeader(filename) {
 }
 
 function fromHeaderToFilename(header) {
-    if (header.startsWith('# ')) {
+    header = header.trim();
+    if (header === '#' || header.startsWith('# ')) {
         return header.slice(2).trim() + '.md';
     }
     return header.trim() + '.md';
@@ -577,7 +592,13 @@ async function handleStoreRequest(mode, action) {
     } finally { db.close(); }
 }
 
-async function saveDirectoryHandle(directoryHandle) {
+async function saveDirectoryHandle(directoryHandle, selectionLockHeld = false) {
+    // Two tabs selecting a new folder together must adopt the same identity;
+    // native draft journals and save locks are keyed by this shared ID.
+    if (navigator.locks && !selectionLockHeld) {
+        return navigator.locks.request('files-md-directory-selection',
+            () => saveDirectoryHandle(directoryHandle, true));
+    }
     let id;
     const keys = await handleStoreRequest('readonly', store => store.getAllKeys());
     for (const key of keys) {
@@ -1088,7 +1109,7 @@ window.addEventListener('beforeunload', function() {
 
 // Worker to process the saving queue
 window.saver = setInterval(() => {
-    if (document.hasFocus()) {
-        syncCurrentFile();
+    if (document.hasFocus() && !getNoteWorkspace().coordinator.pending) {
+        syncCurrentFile().catch(error => logError('Autosave:', error.message));
     }
 }, CURRENT_FILE_SYNC_INTERVAL);

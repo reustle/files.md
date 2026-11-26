@@ -119,7 +119,7 @@ async function exists(path) {
     }
 }
 
-async function remove(path, {moveTo = null, syncDeletion = true} = {}) {
+async function remove(path, {moveTo = null, syncDeletion = true, keepDrafts = false} = {}) {
     if (syncDeletion) requireWritableWorkspace();
     const nativeDraftsToRetire = hasSelectedDiskFolder()
         ? nativeDraftEntries(path).filter(entry => entry.draft.tab === localMirrorID) : [];
@@ -142,13 +142,13 @@ async function remove(path, {moveTo = null, syncDeletion = true} = {}) {
     }
     if (syncDeletion && baseline) pendingFileDeletes.set(path, baseline);
     if (syncDeletion && window.FILES_MD_LOCAL_SERVER && !hasSelectedDiskFolder()) {
-        if (baseline) stageLocalDelete(path, baseline);
+        if (baseline) stageLocalDelete(path, baseline, {moving: !!moveTo});
         else {
             delete localDrafts[path];
             persistLocalDrafts();
         }
     }
-    if (!moveTo) for (const entry of nativeDraftsToRetire) retireNativeDraft(entry);
+    if (!moveTo && !keepDrafts) for (const entry of nativeDraftsToRetire) retireNativeDraft(entry);
     if (syncDeletion && moveTo && !hasSelectedDiskFolder()) recordFileMove(path, moveTo);
     log(`File ${path} removed successfully.`);
 

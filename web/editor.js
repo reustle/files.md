@@ -1,3 +1,38 @@
+const slashCommands = [
+    {
+        name: 'table',
+        label: 'Table — 3 columns, 2 rows',
+        text: '|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |',
+        cursor: {line: 0, ch: 2},
+    },
+];
+
+function slashCommandHints(cm) {
+    const cursor = cm.getCursor();
+    if (cursor.line === 0 || cm.somethingSelected() || cm.getOption('readOnly')) return null;
+    const line = cm.getLine(cursor.line);
+    const match = /^\/([a-z]*)$/.exec(line.slice(0, cursor.ch));
+    if (!match || line.slice(cursor.ch).trim() !== '') return null;
+    const state = cm.getStateAfter(cursor.line);
+    if (state.fencedEndRE || state.indentedCode || state.code) return null;
+
+    return {
+        from: {line: cursor.line, ch: 0},
+        to: {line: cursor.line, ch: line.length},
+        list: slashCommands.filter(command => command.name.startsWith(match[1])).map(command => ({
+            displayText: `${command.label}  ↵`,
+            hint(editor, data) {
+                // Separate block content from neighboring paragraphs. Use one
+                // replacement with its own undo event to restore the command.
+                const before = data.from.line > 1 && editor.getLine(data.from.line - 1).trim() ? '\n' : '';
+                const after = data.to.line < editor.lastLine() && editor.getLine(data.to.line + 1).trim() ? '\n' : '';
+                editor.replaceRange(before + command.text + after, data.from, data.to, 'complete');
+                editor.setCursor({line: data.from.line + (before ? 1 : 0) + command.cursor.line, ch: command.cursor.ch});
+            },
+        })),
+    };
+}
+
 function initEditor(el) {
     if (window.editor !== undefined && el.id === 'editor-textarea' ) {
         editor.off();
@@ -189,6 +224,22 @@ function initEditor(el) {
     };
 
     newEditor.on('inputRead', async function (cm, change) {
+        if (change.text.length === 1 && change.text[0] === '/' && slashCommandHints(cm)) {
+            cm.showHint({
+                hint: slashCommandHints,
+                completeSingle: false,
+                updateOnCursorActivity: true,
+                closeOnUnfocus: true,
+                closeCharacters: /[^a-z/]/,
+                extraKeys: {
+                    Tab(editor) {
+                        editor.closeHint();
+                        return CodeMirror.Pass;
+                    },
+                },
+            });
+            return;
+        }
         if (change.text.length === 1 && change.text[0] === '`') {
             const cursor = cm.getCursor();
             const line = cm.getLine(cursor.line);
@@ -341,6 +392,12 @@ function initEditor(el) {
 
     // Editor keybindings
     newEditor.addKeyMap({
+        'Esc': function (cm) {
+            // show-hint temporarily removes its Escape binding while filtering
+            // on the next animation frame. Dismiss slash commands immediately.
+            if (cm.state.completionActive?.options.hint !== slashCommandHints) return CodeMirror.Pass;
+            cm.closeHint();
+        },
         'Enter': function (cm) { // If header is selected, enter should move cursor to next line
             if (tableEnterCell(cm)) return;
             const cursor = cm.getCursor();

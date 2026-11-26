@@ -51,6 +51,10 @@ const urlsToCache = [
     '/files.js',
     '/local-sync.js',
     '/native-drafts.js',
+    '/note-model.js',
+    '/note-coordinator.js',
+    '/note-storage.js',
+    '/note-workspace.js',
     '/editor.js',
     '/modals.js',
     '/lib/latex/fold-math.js',
@@ -133,9 +137,12 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
     // Authenticated state and endless event streams must always reach the server.
+    // server-config.js only identifies the app's workspace mode. Cache it like
+    // the other scripts so an offline reload cannot fall back to demo mode;
+    // /session and a fresh snapshot still gate permission to edit.
     const requestURL = new URL(event.request.url);
     if (requestURL.pathname === '/session' || requestURL.pathname.startsWith('/notes/') ||
-        requestURL.pathname === '/server-config.js' || requestURL.searchParams.has('token')) return;
+        requestURL.searchParams.has('token')) return;
     // Skip non-GET requests and extensions
     if (event.request.method !== 'GET' ||
         event.request.url.startsWith('chrome-extension:') ||

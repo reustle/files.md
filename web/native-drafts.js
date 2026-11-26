@@ -2,6 +2,11 @@
 // with the server workspace, and each tab owns independent recovery records.
 const NATIVE_DRAFT_PREFIX = 'native-note-drafts-v1:';
 
+function nativeDraftJournal() {
+    const prefix = nativeDraftPrefix();
+    return prefix ? new NoteModel.RecoveryJournal(localStorage, prefix) : null;
+}
+
 function nativeDraftPrefix() {
     const workspace = selectedDiskWorkspaceID();
     return workspace ? NATIVE_DRAFT_PREFIX + workspace + ':' : null;
@@ -16,8 +21,16 @@ function nativeDraftEntries(path) {
         if (!key || !key.startsWith(prefix)) continue;
         const value = localStorage.getItem(key);
         try {
-            const draft = JSON.parse(value);
-            if (draft.path === path && typeof draft.content === 'string') entries.push({key, value, draft});
+            let draft = JSON.parse(value);
+            if (typeof draft.content !== 'string') continue;
+            if (draft.path !== path && draft.noteId && getNoteWorkspace().registry.get(draft.noteId)?.path === path) {
+                // Identity follows a move even when a different tab still owns
+                // an older journal entry. Keep its exact raw value for CAS.
+                const title = draft.editorTitle && noteTitleMatchesPath(draft.editorTitle, draft.path)
+                    ? toHeader(toFilename(path)) : draft.editorTitle;
+                draft = {...draft, path, editorTitle: title};
+            }
+            if (draft.path === path) entries.push({key, value, draft});
         } catch {
             // Keep unreadable records for recovery rather than discarding them.
         }
@@ -39,7 +52,15 @@ function stageNativeDraft(cm) {
         updatedAt: Date.now(),
     };
     try {
-        localStorage.setItem(prefix + localMirrorID + ':' + encodeURIComponent(cm.path), JSON.stringify(draft));
+        Object.assign(draft, draftRevisionMetadata(cm.path, {...draft, version: cm.noteVersion}, cm));
+        // Published records are immutable. Another tab retiring an adopted
+        // revision can never remove this tab's newer keystroke, even if the
+        // storage comparison and removal interleave across renderer processes.
+        const record = nativeDraftJournal().put(draft);
+        for (const entry of nativeDraftEntries(cm.path)) {
+            if (entry.key !== record.key && entry.draft.tab === localMirrorID &&
+                (!entry.draft.noteId || entry.draft.noteId === draft.noteId)) retireNativeDraft(entry);
+        }
     } catch (error) {
         localSyncNotice('Browser recovery storage is unavailable. Keep this tab open until the note is saved to its folder.');
         throw error;
@@ -47,7 +68,7 @@ function stageNativeDraft(cm) {
 }
 
 function retireNativeDraft(entry) {
-    if (localStorage.getItem(entry.key) === entry.value) localStorage.removeItem(entry.key);
+    return nativeDraftJournal()?.retire({key: entry.key, raw: entry.value});
 }
 
 async function recoverNativeDraft(path, diskContent) {
@@ -56,22 +77,16 @@ async function recoverNativeDraft(path, diskContent) {
     const recoveredPaths = [];
     for (const entry of nativeDraftEntries(path)) {
         const draft = entry.draft;
-        const pendingTitle = draft.editorTitle && draft.editorTitle !== toHeader(toFilename(path));
+        const pendingTitle = draft.editorTitle && !noteTitleMatchesPath(draft.editorTitle, path);
         if (draft.content === diskContent && !pendingTitle) {
             retireNativeDraft(entry);
             continue;
         }
         if (draft.baseContent !== diskContent && draft.content !== diskContent) {
             requireWritableWorkspace();
-            // A random suffix and existence check prevent recovery from replacing
-            // any existing note, including another tab's simultaneous recovery.
-            let recoveredPath;
-            do {
-                const suffix = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
-                recoveredPath = '/Conflicts/Recovered ' + suffix + ' ' + toFilename(path);
-            } while (await exists(recoveredPath));
             const recoveredContent = pendingTitle ? draft.editorTitle + '\n' + draft.content : draft.content;
-            await write(recoveredPath, recoveredContent, {stageDraft: false});
+            const result = await getNoteWorkspace().storage.preserveConflict({path, content: recoveredContent});
+            const recoveredPath = result.recoveryPath;
             addMemFile(recoveredPath, {
                 isFile: true, path: recoveredPath,
                 handle: await getFileHandle(recoveredPath),
@@ -87,9 +102,10 @@ async function recoverNativeDraft(path, diskContent) {
     return candidates[0] || null;
 }
 
-function acknowledgeNativeDraft(path, content, editorTitle = toHeader(toFilename(path))) {
+function acknowledgeNativeDraft(path, content, editorTitle = toHeader(toFilename(path)), frame) {
     for (const entry of nativeDraftEntries(path)) {
-        if (entry.draft.content === content && entry.draft.editorTitle === editorTitle) retireNativeDraft(entry);
+        if (entry.draft.content === content && entry.draft.editorTitle === editorTitle &&
+            (!frame || !entry.draft.editId || entry.draft.editId === frame.editId)) retireNativeDraft(entry);
     }
 }
 

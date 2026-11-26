@@ -3,7 +3,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 
 async function waitConnected(page) {
-    await page.waitForFunction(() => (localSyncTimer || (hasSelectedDiskFolder() && currentEditor?.path)) && canModifyWorkspace() && !isSyncingFiles && !isMessingWithCurrentEditor);
+    // Background snapshots may run continuously on a busy workspace. Readiness
+    // means startup completed and editing is enabled, not a sampled idle gap.
+    await page.waitForFunction(() => (localSyncTimer || (hasSelectedDiskFolder() && currentEditor?.path)) &&
+        canModifyWorkspace() && !isMessingWithCurrentEditor && !document.getElementById('new-file').disabled);
 }
 
 async function verifyLockedWorkspace(page) {

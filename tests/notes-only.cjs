@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const {pauseBackgroundSync, resumeBackgroundSync} = require('./workspace-state.cjs');
 
 async function verifyNotesOnlyUI(page, notes) {
     const result = await page.evaluate(() => {
@@ -65,11 +66,19 @@ async function verifyFormerInbox(page, notes) {
         await openFile('/Chat.md');
     });
     assert.equal(await page.evaluate(() => currentEditor.getValue()), '# Chat\nAn ordinary note with an unsaved edit');
+    // Establish a genuinely stale browser edit: polling/watch must not publish
+    // it between typing and the external write, and autosave may still be busy.
+    await page.evaluate(() => {
+        clearInterval(localSyncTimer);
+        Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'hidden'});
+        document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await page.waitForFunction(() => !isSyncingFiles && !isSaving && !isMessingWithCurrentEditor);
     await page.evaluate(() => {
         currentEditor.setValue('# Chat\nKeep this conflicting browser edit');
     });
     await fs.writeFile(filename, 'Independent external edit');
-    await page.evaluate(() => syncCurrentFile());
+    await page.evaluate(async () => { await syncCurrentFile(); await syncLocalNotes(); });
     assert.equal(await fs.readFile(filename, 'utf8'), 'Independent external edit');
     const conflictDir = path.join(notes, 'Conflicts');
     const contents = await Promise.all((await fs.readdir(conflictDir)).map(name => fs.readFile(path.join(conflictDir, name), 'utf8')));
@@ -85,9 +94,13 @@ async function verifyFormerInbox(page, notes) {
     assert.equal(await fs.readFile(path.join(notes, 'Former inbox.md'), 'utf8'), 'Independent external edit');
     await assert.rejects(fs.stat(filename), {code: 'ENOENT'});
     await verifyNotesOnlyUI(page, notes);
+    // Restore normal visibility, polling, and autosave for following checks.
+    await page.reload();
+    await page.waitForFunction(() => localSyncTimer && canModifyWorkspace());
 }
 
 async function verifyInvalidatedSave(page, notes) {
+    await pauseBackgroundSync(page);
     const original = await fs.readFile(path.join(notes, 'Help.md'), 'utf8');
     const results = await page.evaluate(async () => {
         clearInterval(window.saver);
@@ -140,6 +153,7 @@ async function verifyInvalidatedSave(page, notes) {
         writes: 0, locked: false, content: '# Help\nPreserve these pending keystrokes', dirty: true,
     })));
     assert.equal(await fs.readFile(path.join(notes, 'Help.md'), 'utf8'), original);
+    await resumeBackgroundSync(page);
 }
 
 module.exports = {verifyNotesOnlyUI, verifyFormerInbox, verifyInvalidatedSave};

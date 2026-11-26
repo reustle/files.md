@@ -2,6 +2,7 @@
 // Browser absence never asks the server to delete a file. Only remove() does.
 const LOCAL_DRAFT_KEY = 'notes-drafts-v3:' + API_URL;
 const LOCAL_JOURNAL_PREFIX = LOCAL_DRAFT_KEY + ':entry:';
+const localDraftJournal = new NoteModel.RecoveryJournal(localStorage, LOCAL_JOURNAL_PREFIX);
 const localMirrorID = (() => {
     const key = 'notes-mirror-tab:' + API_URL;
     const fresh = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
@@ -50,7 +51,9 @@ function readLocalDrafts() {
             if (draft.deleted) continue;
             if (!previous.deleted) {
                 path = '/Conflicts/Recovered ' + localMirrorID + '-' + Object.keys(drafts).length + ' ' + toFilename(path);
-                draft = {...draft, version: ''};
+                // A recovery copy is a distinct note, not another revision of
+                // the original identity at a second path.
+                draft = {...draft, version: '', noteId: undefined, revision: undefined, editId: undefined};
             }
         }
         drafts[path] = draft;
@@ -106,30 +109,15 @@ async function matchesLocalBaseline(path, content, baseline = getServerFile(path
 }
 
 function persistLocalDrafts() {
-    const retained = new Set();
     const wasStorageFailure = localDraftStorageFailed;
     try {
-        // Write all replacements before removing any older recovery records.
-        for (const [path, draft] of Object.entries(localDrafts)) {
-            draft.journalID ||= LOCAL_JOURNAL_PREFIX + localMirrorID + ':' + Math.random().toString(36).slice(2);
-            let value = JSON.stringify({path, draft});
-            const previous = persistedDraftEntries.get(draft.journalID);
-            if (previous !== undefined && previous !== value) {
-                // Recovery may have adopted an active tab's record. Any edit,
-                // conflict remapping, or acknowledged-version update writes a
-                // new key; retirement below uses the original value as a CAS.
-                draft.journalID = LOCAL_JOURNAL_PREFIX + localMirrorID + ':' + Math.random().toString(36).slice(2);
-                value = JSON.stringify({path, draft});
-            }
-            if (previous !== value) localStorage.setItem(draft.journalID, value);
-            persistedDraftEntries.set(draft.journalID, value);
-            retained.add(draft.journalID);
-        }
-        for (const [key, value] of persistedDraftEntries) {
-            if (retained.has(key)) continue;
-            if (localStorage.getItem(key) === value) localStorage.removeItem(key);
-            persistedDraftEntries.delete(key);
-        }
+        localDraftJournal.replace(Object.entries(localDrafts).map(([path, draft]) => ({
+            key: draft.journalID,
+            value: key => {
+                draft.journalID = key;
+                return {path, draft};
+            },
+        })), persistedDraftEntries);
         if (!malformedLegacyDrafts) localStorage.removeItem(LOCAL_DRAFT_KEY);
         localDraftStorageFailed = false;
         if (wasStorageFailure && !localSyncFailed) localSyncNotice('');
@@ -141,19 +129,28 @@ function persistLocalDrafts() {
     }
 }
 
+function noteTitleMatchesPath(title, path) {
+    const filename = ucfirst(fromHeaderToFilename(sanitizeFilename(title)));
+    // Use the same normalization as header renaming, including empty titles.
+    if (filename === '.md') return toFilename(path).startsWith('Untitled');
+    return filename.toLowerCase() === toFilename(path).toLowerCase();
+}
+
 function stageLocalDraft(path, content, version, editorTitle = localDrafts[path]?.editorTitle) {
     if (!window.FILES_MD_LOCAL_SERVER || hasSelectedDiskFolder() || !isNotePath(path)) return;
     localDrafts[path] = {
         content,
-        ...(editorTitle && editorTitle !== toHeader(toFilename(path)) ? {editorTitle} : {}),
+        ...(editorTitle && !noteTitleMatchesPath(editorTitle, path) ? {editorTitle} : {}),
         version: localDrafts[path]?.version ?? version ?? getServerFile(path)?.version ?? (getServerFile(path) ? 'unknown' : ''),
     };
+    Object.assign(localDrafts[path], draftRevisionMetadata(path, localDrafts[path]));
     persistLocalDrafts();
 }
 
-function stageLocalDelete(path, version) {
+function stageLocalDelete(path, version, {moving = false} = {}) {
     if (!window.FILES_MD_LOCAL_SERVER || hasSelectedDiskFolder() || !isNotePath(path)) return;
     localDrafts[path] = {deleted: true, version};
+    if (!moving) Object.assign(localDrafts[path], draftRevisionMetadata(path, localDrafts[path]));
     persistLocalDrafts();
 }
 
@@ -224,6 +221,7 @@ function updateNoteEditor(cm, content, version) {
 }
 
 async function restoreLocalDrafts() {
+    restoreServerMoves();
     for (const [path, change] of Object.entries(localDirectoryChanges)) {
         if (change.action === 'mkdir') await createDir(path, {syncDirectory: false});
     }
@@ -232,12 +230,23 @@ async function restoreLocalDrafts() {
             pendingFileDeletes.set(path, draft.version);
             continue;
         }
+        restoreNoteFrame(path, draft);
         await write(path, draft.content, {stageDraft: false});
         addMemFile(path, {isFile: true, path, handle: await getFileHandle(path)});
+    }
+    for (const {value: move} of getNoteWorkspace().operations.moves()) {
+        if (move.kind === 'move' && !move.version && await exists(move.source)) {
+            await remove(move.source, {syncDeletion: false});
+        }
     }
 }
 
 async function syncLocalNotes(forcePath) {
+    if (hasSelectedDiskFolder() || !hasLastServerOk()) return;
+    return runNoteMutation('sync', () => synchronizeServerNotes(forcePath));
+}
+
+async function synchronizeServerNotes(forcePath) {
     if (hasSelectedDiskFolder() || !hasLastServerOk()) return;
     while (isSyncingFiles || isMessingWithCurrentEditor || isSaving || isLoadingLocalFiles) {
         await new Promise(resolve => setTimeout(resolve, 25));
@@ -262,7 +271,9 @@ async function syncLocalNotes(forcePath) {
         for (const note of modified) {
             if (isNotePath(note.path) && !localDrafts[note.path]) stageLocalDraft(note.path, note.content);
         }
-        for (const [path, version] of pendingFileDeletes) stageLocalDelete(path, version);
+        for (const [path, version] of pendingFileDeletes) {
+            if (!localDrafts[path]?.deleted) stageLocalDelete(path, version, {moving: pendingFileMoves.has(path)});
+        }
         const directoryChanges = mayWrite ? Object.entries(localDirectoryChanges) : [];
         const mkdirs = directoryChanges.filter(([, change]) => change.action === 'mkdir').map(([path]) => path.slice(1));
         const rmdirs = directoryChanges.filter(([, change]) => change.action === 'rmdir').map(([path]) => path.slice(1));
@@ -272,21 +283,31 @@ async function syncLocalNotes(forcePath) {
             if (draft.deleted) deletes.push(change);
             else writes.push({...change, content: draft.content});
         }
-        const response = await fetch(`${API_URL}/notes/sync`, {
-            method: 'POST', credentials: 'include',
-            headers: {'Content-Type': 'application/json', 'X-FilesMD-Sync': '3'},
-            body: JSON.stringify({writes, deletes, mkdirs, rmdirs}),
-        });
-        const body = await response.text();
+        const workspace = getNoteWorkspace();
+        const sentFrames = new Map();
+        for (const sent of writes) {
+            const path = '/' + sent.path;
+            const frame = restoreNoteFrame(path, localDrafts[path]);
+            sentFrames.set(path, frame);
+            workspace.coordinator.saving(frame);
+        }
+        for (const sent of deletes) {
+            const path = '/' + sent.path;
+            if (!localDrafts[path]?.noteId) continue; // A move owns its source tombstone.
+            const frame = restoreNoteFrame(path, localDrafts[path]);
+            sentFrames.set(path, frame);
+            workspace.coordinator.saving(frame);
+        }
         let snapshot;
-        try { snapshot = JSON.parse(body); } catch {}
-        if ((!response.ok && response.status !== 409) || !snapshot?.files || !Array.isArray(snapshot.directories)) {
-            if (response.status === 401) {
+        try { snapshot = await workspace.storage.sync({writes, deletes, mkdirs, rmdirs}); }
+        catch (error) {
+            for (const frame of sentFrames.values()) workspace.coordinator.failed(frame, error);
+            if (error.status === 401) {
                 setWorkspaceConnection(null);
                 localStorage.removeItem(LAST_SERVER_OK_KEY);
                 localSyncNotice('Reconnect this browser to your notes server to resume editing. Your pending edits are kept.');
             }
-            throw new Error(`Sync failed (${response.status}): ${body}`);
+            throw error;
         }
         const conflicts = snapshot.conflicts || {};
         const resolved = new Map();
@@ -295,6 +316,17 @@ async function syncLocalNotes(forcePath) {
             const copy = conflicts[sent.path];
             const saved = copy ? snapshot.files[copy] : snapshot.files[sent.path];
             if (saved?.content === sent.content && !copy && localDrafts[path] && !localDrafts[path].deleted) {
+                // A journal can reach the server before autosave updates the
+                // browser mirror. Advance an unchanged mirror before rebasing
+                // its version, or its old baseline bytes would look like a new
+                // local edit on the next snapshot/reload. Newer edits retain
+                // their own journal revision throughout these awaited writes.
+                if (await exists(path)) {
+                    const mirrored = await read(path);
+                    if (mirrored === sent.content || await matchesLocalBaseline(path, mirrored)) {
+                        await writeIfContentIsDifferent(path, sent.content, {stageDraft: false});
+                    }
+                }
                 // A newer keystroke made during this request is based on the
                 // version we just saved, not the older request baseline.
                 localDrafts[path].version = saved.version;
@@ -312,7 +344,12 @@ async function syncLocalNotes(forcePath) {
                     if (String(cm.noteVersion || '') === sent.version) cm.noteVersion = saved.version;
                 }
             }
-            if (saved?.content === sent.content && !localDrafts[path]?.editorTitle && !localDrafts[path]?.deleted && localDrafts[path]?.content === sent.content) {
+            const frame = sentFrames.get(path);
+            const acknowledged = saved?.content === sent.content && workspace.coordinator.acknowledge(frame,
+                {version: saved.version, conflict: !!copy});
+            const title = localDrafts[path]?.editorTitle;
+            const pendingTitle = title && !noteTitleMatchesPath(title, path);
+            if (acknowledged && !pendingTitle && !localDrafts[path]?.deleted && localDrafts[path]?.content === sent.content) {
                 delete localDrafts[path];
                 resolved.set(path, sent.content);
             }
@@ -321,11 +358,20 @@ async function syncLocalNotes(forcePath) {
         // disk copies and require a fresh, deliberate delete action.
         for (const sent of deletes) {
             const path = '/' + sent.path;
-            if (String(pendingFileDeletes.get(path) || '') === sent.version) {
+            const draft = localDrafts[path];
+            // The mirror scan may have removed a pending-delete hint after a
+            // reload. The captured durable tombstone is the acknowledgement
+            // authority, including when a disk conflict cancels deletion.
+            if (String(pendingFileDeletes.get(path) || '') === sent.version ||
+                (draft?.deleted && String(draft.version || '') === sent.version)) {
                 pendingFileDeletes.delete(path);
                 pendingFileMoves.delete(path);
-                if (localDrafts[path]?.deleted && String(localDrafts[path].version || '') === sent.version) {
+                const frame = sentFrames.get(path);
+                const conflict = !!snapshot.files[sent.path];
+                const acknowledged = !frame || workspace.coordinator.acknowledge(frame, {version: '', conflict});
+                if (acknowledged && draft?.deleted && String(draft.version || '') === sent.version) {
                     delete localDrafts[path];
+                    if (frame && !conflict) workspace.registry.deleted(frame.noteId);
                 } else if (localDrafts[path] && !snapshot.files[sent.path]) {
                     // The user recreated the note while its deletion request
                     // was in flight. Save that new draft against absence.
@@ -334,12 +380,15 @@ async function syncLocalNotes(forcePath) {
             }
         }
         persistLocalDrafts();
+        settleServerMoves(snapshot);
         for (const [path, sent] of directoryChanges) {
             if (localDirectoryChanges[path]?.id !== sent.id) continue;
             if (sent.action === 'rmdir' || snapshot.directories.includes(path.slice(1))) delete localDirectoryChanges[path];
         }
         persistLocalDirectories();
         await applyNotesSnapshot(snapshot, resolved);
+        workspace.registry.reconcile(Object.values(snapshot.files).map(note => ({path: '/' + note.path, version: note.version})),
+            workspace.coordinator.pendingNoteIds());
         server.initialized = true;
         localNotesInitialized = true;
         setWorkspaceConnection('server');
@@ -426,8 +475,17 @@ async function applyNotesSnapshot(snapshot, resolved) {
                 stageLocalDraft(path, content, baseline.version || 'unknown');
                 continue;
             }
+            // Typing can happen during the awaited read/hash or removal. Never
+            // close that buffer, and restore its mirror if removal already ran.
+            if (localDrafts[path] || editorsForNote(path).some(cm => !cm.isClean())) continue;
             await remove(path, {syncDeletion: false});
+            const pending = localDrafts[path];
+            if (pending && !pending.deleted) {
+                await write(path, pending.content, {stageDraft: false});
+                addMemFile(path, {isFile: true, path, handle: await getFileHandle(path)});
+            }
         }
+        if (localDrafts[path] || editorsForNote(path).some(cm => !cm.isClean())) continue;
         removeServerFile(path);
         localBaselineContents.delete(path);
         for (const cm of open) {
@@ -467,7 +525,7 @@ function startLocalNotesSync() {
     if (!window.FILES_MD_LOCAL_SERVER || hasSelectedDiskFolder() || localSyncTimer) return;
     watchLocalNotes().catch(() => {});
     localSyncTimer = setInterval(() => {
-        if (document.visibilityState === 'visible' && !isSyncingFiles) {
+        if (document.visibilityState === 'visible' && !isSyncingFiles && !getNoteWorkspace().coordinator.pending) {
             syncLocalNotes().catch(() => {});
         }
     }, 2000);
@@ -515,7 +573,7 @@ async function watchLocalNotes() {
                     while ((end = pending.indexOf('\n\n')) !== -1) {
                         const event = pending.slice(0, end);
                         pending = pending.slice(end + 2);
-                        if (/^event: ?change$/m.test(event) && !isSyncingFiles) syncLocalNotes().catch(() => {});
+                        if (/^event: ?change$/m.test(event) && !isSyncingFiles && !getNoteWorkspace().coordinator.pending) syncLocalNotes().catch(() => {});
                     }
                 }
             } finally { reader.releaseLock(); }
@@ -530,7 +588,10 @@ window.addEventListener('workspaceconnectionchange', () => {
 });
 
 window.addEventListener('storage', event => {
-    if (!window.FILES_MD_LOCAL_SERVER || hasSelectedDiskFolder() || event.key !== LAST_SERVER_OK_KEY) return;
+    // Other tabs can emit events after this script loads but before app.js has
+    // initialized workspace helpers. Startup will read the latest shared state.
+    if (!window.FILES_MD_LOCAL_SERVER || typeof hasSelectedDiskFolder !== 'function' ||
+        hasSelectedDiskFolder() || event.key !== LAST_SERVER_OK_KEY) return;
     if (event.newValue === null) {
         setWorkspaceConnection(null);
         localSyncNotice('Connect this browser to your notes folder to enable editing. Any pending edits are kept in this browser.');
@@ -542,13 +603,13 @@ window.addEventListener('storage', event => {
 });
 
 document.addEventListener('visibilitychange', () => {
-    if (!window.FILES_MD_LOCAL_SERVER || hasSelectedDiskFolder()) return;
+    if (!window.FILES_MD_LOCAL_SERVER || typeof hasSelectedDiskFolder !== 'function' || hasSelectedDiskFolder()) return;
     if (document.visibilityState !== 'visible') localWatchController?.abort();
     else if (localSyncTimer) syncLocalNotes().catch(() => {});
 });
 
 window.addEventListener('beforeunload', event => {
-    if (!window.FILES_MD_LOCAL_SERVER || hasSelectedDiskFolder()) return;
+    if (!window.FILES_MD_LOCAL_SERVER || typeof hasSelectedDiskFolder !== 'function' || hasSelectedDiskFolder()) return;
     for (const cm of [window.editor, window.editor2]) {
         if (cm?.path && !cm.isClean()) {
             try { stageLocalDraft(cm.path, noteEditorContent(cm), cm.noteVersion, cm.getLine(0)); } catch {}

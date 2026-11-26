@@ -10,13 +10,22 @@ const {spawn, execFile} = require('node:child_process');
 const {promisify} = require('node:util');
 const assert = require('node:assert/strict');
 const verifyArchiveSafety = require('./archive-safety.cjs');
+const verifySlashCommands = require('./editor-commands.cjs');
+const {pauseBackgroundSync, resumeBackgroundSync} = require('./workspace-state.cjs');
+const {verifyStableNoteIdentity, verifyMoveIntentRecovery, verifyNativeMoveIntentRecovery} = require('./note-architecture.cjs');
+const {verifyTypingDuringSave, verifyNetworkRecovery, verifySnapshotEditRaces, verifyStalledSync, verifyCompetingTabs,
+    verifyServerRestart, verifyNativeConcurrentEdits, verifyOfflineAppReload,
+    verifyLiveDraftRecovery, verifyStaleDeletionRecovery, verifyStalledStartup, verifyEventsDuringStartup} = require('./sync-resilience.cjs');
 const {verifyNotesOnlyUI, verifyFormerInbox, verifyInvalidatedSave} = require('./notes-only.cjs');
 const {verifyLockedWorkspace, verifyUnavailableFolder, verifyProjectTabs, verifySharedAuthorization, verifyManyBackgroundTabs, verifyNativeFolderTabs} = require('./connection-safety.cjs');
 
 const repo = path.resolve(__dirname, '..');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const fixtureTimeoutMs = Number(process.env.SAFETY_FIXTURE_TIMEOUT_MS || 120000);
+const fixtureTimeoutMs = Number(process.env.SAFETY_FIXTURE_TIMEOUT_MS || 600000);
+const fixtureWorkers = Number(process.env.SAFETY_WORKERS || 2);
+const selectedChecks = new Set((process.env.SAFETY_CHECKS || '').split(',').filter(Boolean));
 assert.ok(Number.isFinite(fixtureTimeoutMs) && fixtureTimeoutMs > 0, 'SAFETY_FIXTURE_TIMEOUT_MS must be positive');
+assert.ok(Number.isInteger(fixtureWorkers) && fixtureWorkers > 0, 'SAFETY_WORKERS must be a positive integer');
 
 async function withTimeout(work, milliseconds, message) {
     let timer;
@@ -77,8 +86,19 @@ async function waitForServer(child, url, root) {
 }
 
 async function waitForSync(page) {
-    await page.waitForFunction(() =>
-        server.initialized && !isSyncingFiles && !isSyncingMedia && !isLoadingLocalFiles);
+    try {
+        await page.waitForFunction(() =>
+            server.initialized && !isSyncingFiles && !isSyncingMedia && !isLoadingLocalFiles,
+        null, {polling: 50});
+    } catch (error) {
+        const state = await page.evaluate(() => ({
+            initialized: server.initialized, isSyncingFiles, isSyncingMedia,
+            isLoadingLocalFiles, isSaving, isMessingWithCurrentEditor,
+            connection: getWorkspaceConnection(),
+        }));
+        error.message += `; sync state: ${JSON.stringify(state)}`;
+        throw error;
+    }
 }
 
 async function assertNoSamples(page) {
@@ -158,13 +178,17 @@ async function verifyLiveChanges(page, notes) {
     await page.waitForFunction(() => getMemFile('/Watching/Renamed.md') && !getMemFile('/Watching/Live.md'));
     await assert.rejects(fs.stat(filename), {code: 'ENOENT'});
 
+    // Hold automatic publishing until the external edit exists, so this is a
+    // conflict test even if the polling timer fires between these actions.
+    await page.context().route('**/notes/sync', route => route.abort());
     await page.evaluate(async () => {
         clearInterval(window.saver);
         await openFile('/Watching/Renamed.md');
         currentEditor.setValue('# Renamed\nEdited in the browser');
     });
     await fs.writeFile(renamed, 'Edited outside the app');
-    await page.evaluate(async () => { await syncCurrentFile(); });
+    await page.context().unroute('**/notes/sync');
+    await page.evaluate(async () => { await syncCurrentFile(); await syncLocalNotes(); });
     assert.equal(await fs.readFile(renamed, 'utf8'), 'Edited outside the app');
     const conflicts = await snapshot(path.join(notes, 'Conflicts'));
     assert.ok(Object.values(conflicts).includes('Edited in the browser'));
@@ -390,6 +414,9 @@ async function verifyTitleRecoveryAndSplitPane(page, notes) {
 }
 
 async function verifyInflightEdits(page, notes) {
+    // Own the delayed request: an already-running background snapshot must not
+    // consume this test's gate and allow its explicit request to save both edits.
+    await pauseBackgroundSync(page);
     await page.evaluate(async () => {
         clearInterval(window.saver);
         await openFile('/Hash.md');
@@ -447,6 +474,17 @@ async function verifyInflightEdits(page, notes) {
         await syncLocalNotes();
     });
     assert.equal(await fs.readFile(path.join(notes, 'Recreated.md'), 'utf8'), 'Recreated while deletion was in flight');
+    await page.evaluate(async () => {
+        await openFile('/Hash.md');
+        currentEditor.setValue('# Hash\nJournal acknowledged before autosave');
+        await syncLocalNotes();
+        if (localDrafts['/Hash.md']) throw new Error('Acknowledged journal still pending');
+        if (await read('/Hash.md') !== 'Journal acknowledged before autosave') throw new Error('Acknowledged mirror is stale');
+        await syncLocalNotes();
+        if (localDrafts['/Hash.md']) throw new Error('Old mirror was restaged as a new edit');
+    });
+    await resumeBackgroundSync(page);
+    assert.equal(await fs.readFile(path.join(notes, 'Hash.md'), 'utf8'), 'Journal acknowledged before autosave');
 }
 
 async function verifyPushEvents(page, notes) {
@@ -480,9 +518,17 @@ async function verifyDurableConcurrentDrafts(page, notes) {
     const second = await context.newPage();
     for (const tab of [first, second]) {
         await tab.goto(page.url());
+        await tab.waitForFunction(() => localSyncTimer && canModifyWorkspace());
+        await tab.evaluate(async () => {
+            // This check tests durable offline typing. Stop automatic snapshots
+            // before waiting for idle; busy scans need not expose an idle frame.
+            clearInterval(window.saver);
+            clearInterval(localSyncTimer);
+            Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => 'hidden'});
+            document.dispatchEvent(new Event('visibilitychange'));
+        });
         await waitForSync(tab);
         await tab.evaluate(async () => {
-            clearInterval(window.saver);
             await openFile('/Concurrent.md');
         });
     }
@@ -552,21 +598,34 @@ async function runCase(binary, browserType, volatile, empty) {
     }
     const port = await availablePort();
     const url = `http://127.0.0.1:${port}`;
-    const child = spawn(binary, [], {
-        cwd: root,
-        env: {
-            ...process.env,
-            HTTP_ADDR: `0.0.0.0:${port}`, APP_URL: url, API_URL: url,
-            NOTES_DIR: notes, NOTES_BACKUP_DIR: path.join(root, 'backups'),
-            TOKENS_DIR: path.join(root, 'tokens'), STORAGE_DIR: path.join(root, 'storage'),
-            LOG_FILE: path.join(root, 'server.log'),
-        },
-        stdio: ['ignore', 'ignore', 'pipe'],
-    });
     const logs = [];
     const errors = [];
-    child.stderr.on('data', data => logs.push(data.toString()));
-    const exited = new Promise(resolve => child.once('exit', resolve));
+    let child, exited;
+    const startServer = () => {
+        child = spawn(binary, [], {
+            cwd: root,
+            env: {
+                ...process.env,
+                HTTP_ADDR: `0.0.0.0:${port}`, APP_URL: url, API_URL: url,
+                NOTES_DIR: notes, NOTES_BACKUP_DIR: path.join(root, 'backups'),
+                TOKENS_DIR: path.join(root, 'tokens'), STORAGE_DIR: path.join(root, 'storage'),
+                LOG_FILE: path.join(root, 'server.log'),
+            },
+            stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        child.stderr.on('data', data => logs.push(data.toString()));
+        exited = new Promise(resolve => child.once('exit', resolve));
+    };
+    const restartServer = async whileStopped => {
+        child.kill('SIGTERM');
+        await withTimeout(exited, 3000, 'Test server did not stop for restart');
+        try { await whileStopped(); }
+        finally { startServer(); }
+        await waitForServer(child, url, root);
+        const listeners = await promisify(execFile)('ss', ['-ltn']);
+        assert.ok(listeners.stdout.includes(`0.0.0.0:${port}`), 'Restarted server must listen on all IPv4 interfaces');
+    };
+    startServer();
     let browser;
     let page;
     let passed = false;
@@ -588,6 +647,14 @@ async function runCase(binary, browserType, volatile, empty) {
         await phase('browser startup');
         browser = await browserType.launch({headless: true, ...(executablePath ? {executablePath} : {})});
         const context = await browser.newContext({serviceWorkers: browserType === chromium && !volatile && !empty ? 'allow' : 'block'});
+        context.on('page', tab => {
+            tab.on('pageerror', error => errors.push(error.stack || error.message));
+            tab.on('console', message => logs.push(message.text()));
+            tab.on('dialog', dialog => {
+                errors.push(`Unexpected dialog: ${dialog.message()}`);
+                dialog.dismiss();
+            });
+        });
         await context.addInitScript(() => {
             window.waitForSafetyGate = async (gate, operation, label) => {
                 let timer;
@@ -604,16 +671,12 @@ async function runCase(binary, browserType, volatile, empty) {
         });
         if (volatile) {
             await context.addInitScript(() => {
-                Object.defineProperty(FileSystemFileHandle.prototype, 'createWritable', {value: undefined, configurable: true});
+                if (typeof FileSystemFileHandle !== 'undefined') {
+                    Object.defineProperty(FileSystemFileHandle.prototype, 'createWritable', {value: undefined, configurable: true});
+                }
             });
         }
         page = await context.newPage();
-        page.on('pageerror', error => errors.push(error.stack || error.message));
-        page.on('console', message => logs.push(message.text()));
-        page.on('dialog', dialog => {
-            errors.push(`Unexpected dialog: ${dialog.message()}`);
-            dialog.dismiss();
-        });
         await phase('authentication and startup');
         // A plain link in a fresh browser must explain that login is needed.
         // Probing the session must not ban the subsequent authenticated sync.
@@ -673,12 +736,18 @@ async function runCase(binary, browserType, volatile, empty) {
             await page.click('#new-file');
             await page.waitForFunction(() => currentEditor.path === '/New file.md' && !isMessingWithCurrentEditor);
             assert.equal(await page.evaluate(() => currentEditor.getOption('readOnly')), false);
+            assert.equal(await page.evaluate(() => currentEditor.getSelection()), 'New file');
+            await page.keyboard.type('  First note  ');
+            await page.keyboard.press('Enter');
             await page.keyboard.type('My first real note');
+            assert.equal(await page.evaluate(() => noteEditorContent(currentEditor)), 'My first real note');
             await page.evaluate(async () => {
                 await syncCurrentFile();
                 await syncFilesWithServer();
             });
-            assert.deepEqual(await snapshot(notes), {'New file.md': 'My first real note'});
+            assert.deepEqual(await snapshot(notes), {'First note.md': 'My first real note'});
+            assert.equal(await page.evaluate(() => Object.keys(localDrafts).length), 0,
+                'Whitespace trimmed from the saved filename must not leave a pending rename draft');
         } else {
             const statuses = await page.evaluate(async () => ({
                 md: (await getFileStatus('/Original.md')).status,
@@ -754,7 +823,7 @@ async function runCase(binary, browserType, volatile, empty) {
             // Simulate failure after a new filename was accepted but before its
             // content could be written. Both local and server originals survive.
             const sourceSurvived = await page.evaluate(async () => {
-                currentEditor.setValue('# Renamed by header\nEdited content');
+                currentEditor.setValue('# \t?  renamed by header  ?\t \nEdited content');
                 const original = writeIfContentIsDifferent;
                 writeIfContentIsDifferent = async () => { throw new Error('Simulated disk write failure'); };
                 try {
@@ -779,22 +848,41 @@ async function runCase(binary, browserType, volatile, empty) {
         }
         if (!empty) {
             const checks = [
+                verifySlashCommands,
                 verifyLiveChanges, verifyNestedFolders, verifyFolderOperations,
                 verifyExactContents, verifyFocusDuringRename, verifyTitleRecoveryAndSplitPane,
                 verifyInflightEdits, verifyPushEvents, verifyStorageFailure,
                 verifyDurableConcurrentDrafts, verifyArchiveSafety, verifyFormerInbox, verifyInvalidatedSave,
                 verifyUnavailableFolder, verifyProjectTabs, verifySharedAuthorization, verifyManyBackgroundTabs,
+                verifyTypingDuringSave,
+                verifyNetworkRecovery, verifySnapshotEditRaces, verifyStalledSync, verifyCompetingTabs, verifyServerRestart,
+                verifyLiveDraftRecovery, verifyStaleDeletionRecovery, verifyStalledStartup, verifyEventsDuringStartup,
+                verifyStableNoteIdentity, verifyMoveIntentRecovery,
             ];
+            for (const name of selectedChecks) {
+                assert.ok(['verifyNativeConcurrentEdits', 'verifyOfflineAppReload', 'verifyNativeMoveIntentRecovery'].includes(name) || checks.some(check => check.name === name), 'Unknown SAFETY_CHECKS entry: ' + name);
+            }
             for (const check of checks) {
+                if (selectedChecks.size && !selectedChecks.has(check.name)) continue;
                 await phase(check.name);
-                await check(page, notes);
+                await check(page, notes, {restartServer});
             }
         }
-        if (browserType === chromium && !volatile && !empty) {
+        if (browserType === chromium && !volatile && !empty && (!selectedChecks.size || selectedChecks.has('verifyOfflineAppReload'))) {
+            await phase('verifyOfflineAppReload');
+            await verifyOfflineAppReload(page, notes);
+        }
+        if (browserType === chromium && !volatile && !empty && (!selectedChecks.size || ['verifyNativeConcurrentEdits', 'verifyTypingDuringSave', 'verifyNativeMoveIntentRecovery'].some(name => selectedChecks.has(name)))) {
             await phase('verifyFolderPicker');
             const beforeLocalFolders = await snapshot(notes);
             await verifyFolderPicker(page);
             await verifyNativeFolderTabs(page);
+            await phase('verifyNativeConcurrentEdits');
+            await verifyNativeConcurrentEdits(page);
+            await phase('verifyTypingDuringSave (native folder)');
+            await verifyTypingDuringSave(page, notes);
+            await phase('verifyNativeMoveIntentRecovery');
+            await verifyNativeMoveIntentRecovery(page);
             assert.deepEqual(await snapshot(notes), beforeLocalFolders, 'Selected local folders must never sync into the server workspace');
         }
         assert.deepEqual(errors, []);
@@ -804,6 +892,15 @@ async function runCase(binary, browserType, volatile, empty) {
     try {
         await withTimeout(run(), fixtureTimeoutMs, `Fixture exceeded ${fixtureTimeoutMs}ms: ${label}`);
     } catch (error) {
+        if (page && !page.isClosed()) {
+            try {
+                const state = await withTimeout(page.evaluate(() => ({drafts: localDrafts,
+                    revisions: [...getNoteWorkspace().coordinator.notes], moves: getNoteWorkspace().operations.moves(),
+                    editor: {path: currentEditor?.path, clean: currentEditor?.isClean()},
+                })), 2000, 'Capturing failure state timed out');
+                await fs.writeFile(path.join(root, 'state.json'), JSON.stringify(state, null, 2));
+            } catch { /* The failed browser may already be unavailable. */ }
+        }
         await fs.writeFile(path.join(root, 'failure.json'), JSON.stringify({
             label, phase: currentPhase, elapsedMs: Date.now() - startedAt,
             error: error.stack || String(error), errors,
@@ -837,6 +934,7 @@ async function runCase(binary, browserType, volatile, empty) {
     }
     const cases = [];
     for (const empty of [false, true]) {
+        if (empty && selectedChecks.size) continue;
         if (process.env.BROWSER !== 'firefox') {
             cases.push(() => runCase(binary, chromium, false, empty), () => runCase(binary, chromium, true, empty));
         }
@@ -844,8 +942,8 @@ async function runCase(binary, browserType, volatile, empty) {
             cases.push(() => runCase(binary, firefox, false, empty), () => runCase(binary, firefox, true, empty));
         }
     }
-    for (let i = 0; i < cases.length; i += 4) {
-        const results = await Promise.allSettled(cases.slice(i, i + 4).map(run => run()));
+    for (let i = 0; i < cases.length; i += fixtureWorkers) {
+        const results = await Promise.allSettled(cases.slice(i, i + fixtureWorkers).map(run => run()));
         const failures = results.filter(result => result.status === 'rejected');
         if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Safety regression failed');
     }

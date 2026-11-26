@@ -27,6 +27,11 @@ the first successful directory snapshot enables editing. A reload while the
 server is unavailable stays read-only and preserves cached notes and drafts.
 Once connected, a temporary network interruption can still use the existing
 draft recovery mechanism. Rejected authentication locks editing again.
+Session checks and sync requests time out after fifteen seconds, including response-body reads,
+so a stalled connection releases the save lock and pending drafts can retry.
+With the service worker installed, a fully offline reload retains the cached
+server-workspace configuration; it never grants editing permission without a
+fresh session and directory check.
 
 The access cookie persists across browser sessions and server restarts, so a
 new tab normally reconnects without another access link. Clearing browser site

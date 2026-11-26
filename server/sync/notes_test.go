@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,6 +73,75 @@ func TestNotesConcurrentEditKeepsDiskAndBrowserCopies(t *testing.T) {
 	require.Equal(t, "edited in browser", result.Files[copyPath].Content)
 	_, retry := call(request)
 	require.Len(t, retry.Files, 2, "retry must not create endless conflict copies")
+}
+
+func TestNotesConflictRetryWithOccupiedRecoveryName(t *testing.T) {
+	_, store, call := notesFixture(t)
+	require.NoError(t, store.WriteNote("Note.md", "disk edit", ""))
+	content := "offline browser edit"
+	copyPath := fmt.Sprintf("Conflicts/Note (browser %s).md", fs.ContentVersion("Note.md\x00" + content)[:12])
+	require.NoError(t, store.WriteNote(copyPath, "existing recovery note must survive", ""))
+	request := notesRequest{Writes: []noteChange{{Path: "Note.md", Content: content, Version: fs.ContentVersion("old")}}}
+	var recovered string
+	for i := 0; i < 3; i++ {
+		code, result := call(request)
+		require.Equal(t, http.StatusConflict, code)
+		require.Equal(t, "disk edit", result.Files["Note.md"].Content)
+		require.Equal(t, "existing recovery note must survive", result.Files[copyPath].Content)
+		require.Len(t, result.Files, 3, "lost acknowledgements must not create duplicate recovery notes")
+		if i == 0 {
+			recovered = result.Conflicts["Note.md"]
+		}
+		require.Equal(t, recovered, result.Conflicts["Note.md"])
+		require.Equal(t, content, result.Files[recovered].Content)
+	}
+}
+
+type denyConflictDirectoryFS struct{ afero.Fs }
+
+func (f denyConflictDirectoryFS) MkdirAll(name string, perm os.FileMode) error {
+	if strings.Contains(filepath.ToSlash(name), "/Conflicts") {
+		return os.ErrPermission
+	}
+	return f.Fs.MkdirAll(name, perm)
+}
+
+func TestNotesConflictPreservationFailureDoesNotAcknowledgeOrDelete(t *testing.T) {
+	root, store, call := notesFixture(t)
+	for _, name := range []string{"Conflict.md", "Source.md", "Unrelated.md"} {
+		require.NoError(t, store.WriteNote(name, "original", ""))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(root, "Conflict.md"), []byte("external edit"), 0600))
+	request := notesRequest{
+		Writes: []noteChange{
+			{Path: "Conflict.md", Content: "browser edit", Version: fs.ContentVersion("original")},
+			{Path: "Unrelated.md", Content: "independent edit", Version: fs.ContentVersion("original")},
+		},
+		Deletes: []noteChange{{Path: "Source.md", Version: fs.ContentVersion("original")}},
+	}
+	failing, err := fs.NewFS(root, denyConflictDirectoryFS{&fs.VersionedOSFS{
+		Fs: afero.NewOsFs(), Root: root, BackupDir: t.TempDir(),
+	}})
+	require.NoError(t, err)
+	fs.NewUserFS = func(int64) (*fs.FS, error) { return failing, nil }
+	code, result := call(request)
+	require.Equal(t, http.StatusInternalServerError, code)
+	require.Empty(t, result.Files, "failure must not masquerade as an acknowledged snapshot")
+	for name, expected := range map[string]string{"Conflict.md": "external edit", "Source.md": "original", "Unrelated.md": "original"} {
+		note, err := store.ReadNote(name)
+		require.NoError(t, err)
+		require.Equal(t, expected, note.Content)
+	}
+	fs.NewUserFS = func(int64) (*fs.FS, error) { return store, nil }
+	code, result = call(request)
+	require.Equal(t, http.StatusConflict, code)
+	require.Equal(t, "browser edit", result.Files[result.Conflicts["Conflict.md"]].Content)
+	require.Equal(t, "original", result.Files["Source.md"].Content)
+	require.Equal(t, "original", result.Files["Unrelated.md"].Content)
+	// The nonconflicting edit remains pending and can be retried on its own.
+	code, result = call(notesRequest{Writes: request.Writes[1:]})
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, "independent edit", result.Files["Unrelated.md"].Content)
 }
 
 func TestNotesDeletionNeedsMatchingContentAndCancelsWholeBatch(t *testing.T) {

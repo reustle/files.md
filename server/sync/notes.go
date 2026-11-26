@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/zakirullin/files.md/server/fs"
 )
@@ -107,9 +106,16 @@ func SyncNotes(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			name := strings.TrimSuffix(path.Base(change.Path), path.Ext(change.Path))
-			copyPath := fmt.Sprintf("Conflicts/%s (browser %s).md", name, fs.ContentVersion(change.Path + "\x00" + change.Content)[:12])
-			if old, ok := snapshot.Files[copyPath]; ok && old.Content != change.Content {
-				copyPath = fmt.Sprintf("Conflicts/%s (browser %d).md", name, time.Now().UnixNano())
+			stem := fmt.Sprintf("Conflicts/%s (browser %s)", name, fs.ContentVersion(change.Path + "\x00" + change.Content)[:12])
+			copyPath := stem + ".md"
+			for suffix := 1; ; suffix++ {
+				old, exists := snapshot.Files[copyPath]
+				if !exists || old.Content == change.Content {
+					break
+				}
+				// Stable collision names make lost-response retries idempotent,
+				// while preserving any earlier recovery note at the original name.
+				copyPath = fmt.Sprintf("%s %d.md", stem, suffix)
 			}
 			if old, ok := snapshot.Files[copyPath]; !ok || old.Content != change.Content {
 				if err := store.WriteNote(copyPath, change.Content, ""); err != nil {

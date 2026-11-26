@@ -920,53 +920,13 @@ function getImageExtension(mimeType) {
     return extensions[mimeType] || 'png';
 }
 
-// TODO can we reuse moveFile?
 async function moveCurrentFile(toDir) {
     if (!canModifyWorkspace()) { showToast('Connect to a folder on disk before changing files.'); return; }
-    const cm = currentEditor;
-    const oldPath = cm.path;
+    const oldPath = currentEditor.path;
     const newPath = joinPath('/', toDir, toFilename(oldPath));
     if (oldPath === newPath) return;
-    if (hasSelectedDiskFolder()) {
-        try { await moveFile(oldPath, newPath); }
-        catch (error) { showToast(error.message || 'Could not move the note'); }
-        return;
-    }
-    while (isMessingWithCurrentEditor || isSyncingFiles || isSaving) {
-        await new Promise(resolve => setTimeout(resolve, 25));
-    }
-    if (cm.path !== oldPath) return;
-    isMessingWithCurrentEditor = true;
-    const readOnly = cm.getOption('readOnly');
-    cm.setOption('readOnly', true);
-
-    try {
-        if (await exists(newPath)) throw new Error('Destination already exists: ' + newPath);
-        const content = noteEditorContent(cm);
-        await writeIfContentIsDifferent(newPath, content);
-        // TODO move to saveTextFile?
-        removeMemFile(oldPath);
-        // delete files[editor.currentDir][editor.currentFile];
-        log('MOVING to DIR:', toDir);
-
-        addMemFile(newPath, {
-            isFile: true,
-            content: content,
-            lastModified: 0,
-            path: newPath,
-            handle: await getFileHandle(newPath),
-        });
-
-        await remove(oldPath, {moveTo: newPath});
-        cm.path = newPath;
-        await renderSidebar();
-    } catch (error) {
-        logError('Error moving file:', error);
-        showToast(error.message || 'Could not move the note');
-    } finally {
-        cm.setOption('readOnly', readOnly);
-        isMessingWithCurrentEditor = false;
-    }
+    try { await moveFile(oldPath, newPath); }
+    catch (error) { showToast(error.message || 'Could not move the note'); }
 }
 
 // TODO lock on files modification?
@@ -999,12 +959,13 @@ function addMemFile(path, memFile) {
     // The directory order should stay as established by loadLocalFiles
 }
 
-async function moveFile(oldPath, newPath, {lockHeld = false, nativeLockHeld = false} = {}) {
+async function moveFile(oldPath, newPath, options = {}) {
     requireWritableWorkspace();
-    if (hasSelectedDiskFolder() && navigator.locks && !nativeLockHeld) {
-        return navigator.locks.request('files-md-native:' + selectedDiskWorkspaceID(),
-            () => moveFile(oldPath, newPath, {lockHeld, nativeLockHeld: true}));
-    }
+    return runNoteMutation('move', token => moveNoteFile(oldPath, newPath, {...options, token}), {token: options.token});
+}
+
+async function moveNoteFile(oldPath, newPath, {lockHeld = false, token} = {}) {
+    requireWritableWorkspace();
     if (oldPath === newPath) {
         return;
     }
@@ -1020,7 +981,7 @@ async function moveFile(oldPath, newPath, {lockHeld = false, nativeLockHeld = fa
                 const previousEditor = currentEditor;
                 try {
                     currentEditor = cm;
-                    await syncCurrentFile(true, nativeLockHeld);
+                    await syncCurrentFile(true, token);
                 } finally { currentEditor = previousEditor; }
                 if (cm.path !== oldPath || !cm.isClean() || cm.getValue() !== before) {
                     throw new Error('The note changed while preparing the move. Review it and try again.');
@@ -1050,7 +1011,9 @@ async function moveFile(oldPath, newPath, {lockHeld = false, nativeLockHeld = fa
         const pending = window.FILES_MD_LOCAL_SERVER && !hasSelectedDiskFolder() && localDrafts[oldPath];
         const content = dirtyEditor ? noteEditorContent(dirtyEditor)
             : pending && !pending.deleted ? pending.content : diskContent;
-        await writeIfContentIsDifferent(newPath, content);
+        const move = await beginNoteMove(oldPath, newPath, content, dirtyEditor || openEditors[0]);
+        const nativeResult = hasSelectedDiskFolder() ? await commitNativeMove(move) : null;
+        if (!nativeResult) await writeIfContentIsDifferent(newPath, content);
         if (pending?.editorTitle) stageLocalDraft(newPath, content, undefined, pending.editorTitle);
 
         log('saving ' + newPath);
@@ -1069,7 +1032,8 @@ async function moveFile(oldPath, newPath, {lockHeld = false, nativeLockHeld = fa
 
         // Keep the destination in the same batch as the source deletion,
         // including when the moved file is open in an editor.
-        await remove(oldPath, {moveTo: newPath});
+        if (!nativeResult) await remove(oldPath, {moveTo: newPath});
+        finishNoteMove(move);
         for (const cm of openEditors) {
             if (cm.getLine(0) === toHeader(toFilename(oldPath))) {
                 cm.replaceRange(toHeader(toFilename(newPath)), {line: 0, ch: 0},
@@ -1078,6 +1042,7 @@ async function moveFile(oldPath, newPath, {lockHeld = false, nativeLockHeld = fa
             cm.path = newPath;
             if (hasSelectedDiskFolder()) {
                 cm.nativeBaselineContent = content;
+                cm.noteVersion = nativeResult.version;
                 cm.markClean();
             }
         }
@@ -1343,8 +1308,9 @@ async function openFile(path, saveToHistory = true, el = 'editor-textarea') {
             currentEditor.setValue(recovered);
         }
         currentEditor.setOption('readOnly', !canModifyWorkspace());
-        currentEditor.noteVersion = hasSelectedDiskFolder() ? undefined
+        currentEditor.noteVersion = hasSelectedDiskFolder() ? await NoteStorage.contentVersion(nativeDiskContent)
             : localDrafts[path]?.version ?? getServerFile(path)?.version;
+        bindNoteEditor(currentEditor);
         log(`File ${path} opened in: ${(end - start).toFixed(3)} milliseconds, opId: ${id}`);
 
         // Once we spent enough time in file, set viewportMargin to infinity to prevent artefacts.
@@ -1364,18 +1330,32 @@ async function openFile(path, saveToHistory = true, el = 'editor-textarea') {
     }
 }
 
-// 0) Read content from local fs
-// 1) Save current editor content to local filesystem if there's diff
-// 2) Sync it with the server
-// TODO add hash of last read file comparison, merge on conflict (in which scenarios in can happen though?)
-// TODO It should be atomic.
-// If currentEditor is changed during the execution of this function, we'll have RC.
-// So, wherever we change currentEditor reference, we should lock via isMessingWithCurrentEditor.
-async function syncCurrentFile(switchAwayEditor = false, nativeLockHeld = false) {
-    if (hasSelectedDiskFolder() && navigator.locks && !nativeLockHeld) {
-        return navigator.locks.request('files-md-native:' + selectedDiskWorkspaceID(),
-            () => syncCurrentFile(switchAwayEditor, true));
+// UI entry point: capture the editor before enqueueing, then revalidate it.
+// The coordinator owns mutation ordering and native cross-tab locking; UI
+// guards below only protect navigation while an editor buffer is being read.
+async function syncCurrentFile(switchAwayEditor = false, token) {
+    if (!window.FILES_MD_LOCAL_SERVER && !hasSelectedDiskFolder()) return persistEditorBuffer(switchAwayEditor);
+    if (!canModifyWorkspace() || !window.currentEditor?.path) return;
+    const workspace = getNoteWorkspace();
+    const cm = currentEditor;
+    const path = cm.path;
+    const saved = await runNoteMutation('save', async transaction => {
+        // Navigation/selection still owns its UI guard. Storage mutations are
+        // serialized by the coordinator, rather than dropped when a save is busy.
+        while (isMessingWithCurrentEditor || isLoadingLocalFiles || isSyncingFiles || isSaving) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        if (currentEditor !== cm || cm.path !== path || !canModifyWorkspace()) return false;
+        return persistEditorBuffer(switchAwayEditor, transaction);
+    }, {token, workspace});
+    if (saved && !token && !switchAwayEditor && !workspace.native && getNoteWorkspace() === workspace) {
+        // A local save remains successful while the server is unavailable. The
+        // sync layer reports the failure and retains the durable pending edit.
+        try { await syncLocalNotes(); } catch (error) { logError('Error during sync with server:', error); }
     }
+}
+
+async function persistEditorBuffer(switchAwayEditor = false, token) {
     if (!canModifyWorkspace()) return;
     if (files === undefined || debug || !window.currentEditor || currentEditor.path === undefined) {
         return;
@@ -1399,7 +1379,7 @@ async function syncCurrentFile(switchAwayEditor = false, nativeLockHeld = false)
     if (window.FILES_MD_LOCAL_SERVER) {
         while (isSyncingFiles) await new Promise(resolve => setTimeout(resolve, 25));
     }
-    // TODO replace with queues?
+    // The captured editor must still be valid after asynchronous handle lookup.
     if (!canModifyWorkspace() || isMessingWithCurrentEditor || currentEditor !== savingEditor ||
         !savingPath || savingEditor.path !== savingPath) {
         return;
@@ -1412,16 +1392,21 @@ async function syncCurrentFile(switchAwayEditor = false, nativeLockHeld = false)
     }
 
     if (hasSelectedDiskFolder() && !savingEditor.isClean()) {
-        const priorReadOnly = savingEditor.getOption('readOnly');
-        savingEditor.setOption('readOnly', true);
+        const checkedValue = savingEditor.getValue();
         try {
             stageNativeDraft(savingEditor);
             const diskContent = await read(path);
             if (savingEditor.nativeBaselineContent !== undefined && diskContent !== savingEditor.nativeBaselineContent) {
                 await recoverNativeDraft(path, diskContent);
-                savingEditor.setValue(toHeader(toFilename(path)) + '\n' + diskContent);
-                savingEditor.nativeBaselineContent = diskContent;
-                savingEditor.markClean();
+                const diskVersion = await NoteStorage.contentVersion(diskContent);
+                // Recovery can take time. Typing must remain enabled, and a
+                // newer journal/buffer must not be replaced by this snapshot.
+                if (savingEditor.getValue() === checkedValue) {
+                    savingEditor.setValue(toHeader(toFilename(path)) + '\n' + diskContent);
+                    savingEditor.nativeBaselineContent = diskContent;
+                    savingEditor.noteVersion = diskVersion;
+                    savingEditor.markClean();
+                }
                 isMessingWithCurrentEditor = false;
                 return;
             }
@@ -1429,8 +1414,6 @@ async function syncCurrentFile(switchAwayEditor = false, nativeLockHeld = false)
             showToast('Could not safely save this note. Your draft is kept: ' + error.message);
             isMessingWithCurrentEditor = false;
             return;
-        } finally {
-            savingEditor.setOption('readOnly', priorReadOnly);
         }
     }
 
@@ -1444,7 +1427,9 @@ async function syncCurrentFile(switchAwayEditor = false, nativeLockHeld = false)
         if (badHeaderChar !== null) {
             showToast(`Filename cannot contain "${badHeaderChar}"`);
         }
-        let newFilename = sanitizeFilename(rawFromHeader);
+        // Sanitize before converting so exposed whitespace is trimmed before
+        // the extension is appended and the first letter is capitalized.
+        let newFilename = ucfirst(fromHeaderToFilename(sanitizeFilename(firstLine)));
         // If filename is empty, generate an available "Untitled" name
         // TODO We don't handle txt renaming here
         let hasEmptyName = newFilename.trim() === '.md';
@@ -1467,82 +1452,92 @@ async function syncCurrentFile(switchAwayEditor = false, nativeLockHeld = false)
 
         const hasFilenameChanged = newFilename.toLowerCase() !== filename.toLowerCase();
         if (hasFilenameChanged) {
-            const originalReadOnly = savingEditor.getOption('readOnly');
-            savingEditor.setOption('readOnly', true);
-            try {
-                log('Filename has changed from ', filename, 'to', newFilename);
+            // Autosave must keep accepting keystrokes during asynchronous I/O.
+            // Journal the destination before awaiting writes, so later typing
+            // stays attached to the new path and survives an interrupted move.
+            log('Filename has changed from ', filename, 'to', newFilename);
 
-                const newPath = joinPath(toDirPath(path), newFilename);
+            const newPath = joinPath(toDirPath(path), newFilename);
 
 
-                // Do not delete existing files with same name. Compare names
-                // case-insensitively, as most local filesystems do.
-                let dirFiles = files;
-                for (const dir of toDirPath(path).split('/').filter(s => s !== '')) {
-                    dirFiles = dirFiles && dirFiles[dir + '/'];
-                }
-                const nameTaken = dirFiles && Object.keys(dirFiles).some(
-                    name => !name.endsWith('/') && name.toLowerCase() === newFilename.toLowerCase());
-                if (nameTaken) {
-                    showToast(`File "${trimPostfix(newFilename, '.md')}" already exists`);
-                    isMessingWithCurrentEditor = false;
-                    return;
-                }
-
-                let content = getSavingContent();
-
-                // Probe the new path before deleting the old file. Sanitization should
-                // catch the common cases, but if the filesystem still rejects the name
-                // for any reason (reserved Windows names, length limits, …), we'd
-                // otherwise lose the file entirely.
-                let newHandle;
-                try {
-                    newHandle = await getFileHandle(newPath, true);
-                } catch (error) {
-                    logError('Cannot rename, filesystem rejected new name:', newPath, error);
-                    alert(`Cannot rename file to "${newFilename}": ${error.message || error.name}`);
-                    isMessingWithCurrentEditor = false;
-                    return;
-                }
-
-                // Change the file immediately, because on further await calls it can be synced by syncTexts.
-                savingEditor.path = newPath;
-
-                // Save the full destination before removing the source. Merely
-                // creating an empty handle is not evidence that writing succeeded.
-                content = getSavingContent();
-                try {
-                    await writeIfContentIsDifferent(newPath, content);
-                } catch (error) {
-                    savingEditor.path = path;
-                    throw error;
-                }
-
-                addMemFile(newPath, {
-                    isFile: true,
-                    content: content,
-                    lastModified: 0,
-                    path: newPath,
-                    handle: newHandle,
-                });
-                await remove(path, {moveTo: newPath});
-                if (hasSelectedDiskFolder()) {
-                    savingEditor.nativeBaselineContent = content;
-                    acknowledgeNativeDraft(path, content, savingEditor.getLine(0));
-                }
-                log('Created', newPath);
-
-                await renderSidebar();
-
-                // Used further for syncing.
-                // filename = newFilename;
-
-                // Let's call it a day?
+            // Do not delete existing files with same name. Compare names
+            // case-insensitively, as most local filesystems do.
+            let dirFiles = files;
+            for (const dir of toDirPath(path).split('/').filter(s => s !== '')) {
+                dirFiles = dirFiles && dirFiles[dir + '/'];
+            }
+            const nameTaken = dirFiles && Object.keys(dirFiles).some(
+                name => !name.endsWith('/') && name.toLowerCase() === newFilename.toLowerCase());
+            if (nameTaken) {
+                showToast(`File "${trimPostfix(newFilename, '.md')}" already exists`);
                 isMessingWithCurrentEditor = false;
                 return;
-            } finally {
-                savingEditor.setOption('readOnly', originalReadOnly);
             }
+
+            let content = getSavingContent();
+
+            // Probe the new path before deleting the old file. Sanitization should
+            // catch the common cases, but if the filesystem still rejects the name
+            // for any reason (reserved Windows names, length limits, …), we'd
+            // otherwise lose the file entirely.
+            const move = await beginNoteMove(path, newPath, content, savingEditor);
+            let newHandle;
+            try {
+                if (!hasSelectedDiskFolder()) newHandle = await getFileHandle(newPath, true);
+            } catch (error) {
+                cancelNoteMove(move);
+                logError('Cannot rename, filesystem rejected new name:', newPath, error);
+                alert(`Cannot rename file to "${newFilename}": ${error.message || error.name}`);
+                isMessingWithCurrentEditor = false;
+                return;
+            }
+
+            // Change the file immediately, because on further await calls it can be synced by syncTexts.
+            savingEditor.path = newPath;
+
+            // Save the full destination before removing the source. Merely
+            // creating an empty handle is not evidence that writing succeeded.
+            content = getSavingContent();
+            const savedTitle = savingEditor.getLine(0);
+            updateNoteMove(move, content, savedTitle);
+            if (window.FILES_MD_LOCAL_SERVER) stageLocalDraft(newPath, content, undefined, savedTitle);
+            if (hasSelectedDiskFolder()) stageNativeDraft(savingEditor);
+            try {
+                if (hasSelectedDiskFolder()) {
+                    await commitNativeMove(move);
+                    newHandle = await getFileHandle(newPath);
+                } else await writeIfContentIsDifferent(newPath, content);
+            } catch (error) {
+                savingEditor.path = path;
+                if (window.FILES_MD_LOCAL_SERVER) stageLocalDraft(path, getSavingContent(), savingEditor.noteVersion, savingEditor.getLine(0));
+                if (hasSelectedDiskFolder()) stageNativeDraft(savingEditor);
+                throw error;
+            }
+
+            addMemFile(newPath, {
+                isFile: true,
+                content: content,
+                lastModified: 0,
+                path: newPath,
+                handle: newHandle,
+            });
+            if (!hasSelectedDiskFolder()) await remove(path, {moveTo: newPath});
+            finishNoteMove(move);
+            if (hasSelectedDiskFolder()) {
+                savingEditor.nativeBaselineContent = content;
+                savingEditor.noteVersion = await NoteStorage.contentVersion(content);
+                stageNativeDraft(savingEditor);
+                acknowledgeNativeDraft(path, content, savedTitle);
+            }
+            log('Created', newPath);
+
+            await renderSidebar();
+
+            // Used further for syncing.
+            // filename = newFilename;
+
+            isMessingWithCurrentEditor = false;
+            return true;
         }
     } catch (error) {
         logError('Error during filename change:', error);
@@ -1608,15 +1603,19 @@ async function syncCurrentFile(switchAwayEditor = false, nativeLockHeld = false)
                 // If we override flag in the end, we would lose any changes that occurred during the 3 await calls.
                 if (window.FILES_MD_LOCAL_SERVER) stageLocalDraft(path, freshContent, savingEditor.noteVersion);
                 savingEditor.markClean();
-                const writable = await file.handle.createWritable();
-                await writable.write(freshContent);
-                // Buffer is flushed on disk at this moment. It could be interrupted
-                // by the event loop, so we use isSaving guard.
-                await writable.close();
                 if (hasSelectedDiskFolder()) {
+                    const workspace = getNoteWorkspace();
+                    const frame = noteDraftFrame(path, {content: freshContent, editorTitle: savedTitle, version: savingEditor.noteVersion}, savingEditor);
+                    const result = await workspace.coordinator.save(workspace.storage, frame, token);
+                    if (result.conflict) throw new Error('The note changed on disk; your edit was preserved in ' + result.recoveryPath);
                     savingEditor.nativeBaselineContent = freshContent;
-                    acknowledgeNativeDraft(path, freshContent, savedTitle);
+                    savingEditor.noteVersion = result.version;
+                    acknowledgeNativeDraft(path, freshContent, savedTitle, frame);
                     if (!savingEditor.isClean()) stageNativeDraft(savingEditor);
+                } else {
+                    const writable = await file.handle.createWritable();
+                    await writable.write(freshContent);
+                    await writable.close();
                 }
             } else {
                 // When could that happen?
@@ -1640,13 +1639,14 @@ async function syncCurrentFile(switchAwayEditor = false, nativeLockHeld = false)
 
     isMessingWithCurrentEditor = false;
 
-    if (!switchAwayEditor) {
+    if (!switchAwayEditor && !token) {
         try {
             await syncLocalFileWithServer(path);
         } catch (error) {
             logError('Error during sync with server:', error);
         }
     }
+    return true;
 }
 
 function hash(str) {
@@ -1982,12 +1982,23 @@ function findSiblingPath(path) {
     return nextPath;
 }
 
-async function removeCurrentFile(nativeLockHeld = false, targetEditor = currentEditor, targetPath = targetEditor?.path) {
+async function removeCurrentFile(targetEditor = currentEditor, targetPath = targetEditor?.path) {
     if (!canModifyWorkspace()) { showToast('Connect to a folder on disk before changing files.'); return; }
-    if (hasSelectedDiskFolder() && navigator.locks && !nativeLockHeld) {
-        return navigator.locks.request('files-md-native:' + selectedDiskWorkspaceID(),
-            () => removeCurrentFile(true, targetEditor, targetPath));
-    }
+    const completed = await runNoteMutation('delete', transaction => removeEditorNote(targetEditor, targetPath, transaction));
+    if (!completed || currentEditor !== targetEditor) return;
+    // Navigation can save another pane. Release the mutation lane first so
+    // that save can enter it independently, and keep navigation in this pane.
+    if (completed.nextFilePath) {
+        await openFile(completed.nextFilePath, true, targetEditor === window.editor2 ? 'editor2-textarea' : 'editor-textarea');
+    } else if (targetEditor === window.editor2) {
+        hideEditor2();
+        currentEditor = editor;
+        editor.focus();
+    } else await openNotesHome({saveCurrent: false});
+}
+
+async function removeEditorNote(targetEditor, targetPath, token) {
+    if (!canModifyWorkspace()) { showToast('Connect to a folder on disk before changing files.'); return; }
     const cm = targetEditor;
     const path = targetPath;
     if (!path || cm?.path !== path) return;
@@ -2002,7 +2013,7 @@ async function removeCurrentFile(nativeLockHeld = false, targetEditor = currentE
         const previousEditor = currentEditor;
         try {
             currentEditor = cm;
-            await syncCurrentFile(true, nativeLockHeld);
+            await syncCurrentFile(true, token);
         } finally { currentEditor = previousEditor; }
         if (cm.path !== path || !cm.isClean() || cm.getValue() !== before) {
             showToast('The note changed while preparing the archive. Review it and try again.');
@@ -2015,16 +2026,28 @@ async function removeCurrentFile(nativeLockHeld = false, targetEditor = currentE
     cm.setOption('readOnly', true);
     try {
         if (permanent) {
-            await remove(path);
+            if (hasSelectedDiskFolder()) {
+                const workspace = getNoteWorkspace();
+                const frame = workspace.coordinator.edit({noteId: cm.noteId, path, version: cm.noteVersion, deleted: true});
+                const result = await workspace.storage.remove({path, version: cm.noteVersion});
+                if (result.conflict) throw new Error('The note changed on disk. Review it before deleting it.');
+                workspace.coordinator.acknowledge(frame);
+                workspace.registry.deleted(cm.noteId);
+                for (const entry of nativeDraftEntries(path)) {
+                    if (entry.draft.tab === localMirrorID) retireNativeDraft(entry);
+                }
+            } else await remove(path);
         } else {
             const destination = '/archive/' + toFilename(path);
             if (await exists(destination)) throw new Error('Destination already exists: ' + destination);
             // Archive the visible editor contents, including edits made before
             // the autosave timer fires. A failed move must leave the editor open.
             if (!cm.isClean()) await writeIfContentIsDifferent(path, noteEditorContent(cm));
-            await moveFile(path, destination, {lockHeld: true, nativeLockHeld});
+            await moveFile(path, destination, {lockHeld: true, token});
         }
         cm.path = undefined;
+        cm.setValue('');
+        cm.markClean();
     } catch (error) {
         logError('Cannot archive or delete note:', error);
         showToast(error.message || 'Could not archive or delete the note');
@@ -2034,7 +2057,5 @@ async function removeCurrentFile(nativeLockHeld = false, targetEditor = currentE
         isMessingWithCurrentEditor = false;
     }
     await renderSidebar();
-    if (currentEditor !== cm) return;
-    if (nextFilePath) await openFile(nextFilePath);
-    else await openNotesHome({saveCurrent: false});
+    return {nextFilePath};
 }
