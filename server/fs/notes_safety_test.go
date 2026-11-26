@@ -68,7 +68,7 @@ func TestAtomicNoteFailuresPreserveOriginalAndCleanStaging(t *testing.T) {
 			root := t.TempDir()
 			name := filepath.Join(root, "Note.md")
 			require.NoError(t, os.WriteFile(name, []byte("original"), 0600))
-			store, err := NewFS(root, failingNoteFS{Fs: afero.NewOsFs(), stage: stage})
+			store, err := NewFS(root, &DurableOSFS{Root: root, Fs: failingNoteFS{Fs: afero.NewOsFs(), stage: stage}})
 			require.NoError(t, err)
 			require.Error(t, store.WriteNote("Note.md", "replacement", ContentVersion("original")))
 			data, err := os.ReadFile(name)
@@ -112,47 +112,4 @@ func TestNotesStateSequenceNeverDeletesWithoutMatchingExplicitVersion(t *testing
 	require.NoError(t, store.DeleteNote("Note.md", baseline))
 	_, err = store.ReadNote("Note.md")
 	require.True(t, errors.Is(err, os.ErrNotExist))
-}
-
-func TestVersionedBackupsMustContainVerifiedOriginalBytes(t *testing.T) {
-	for _, damaged := range []string{"truncated", "directory", "symlink"} {
-		t.Run(damaged, func(t *testing.T) {
-			root, backup := t.TempDir(), t.TempDir()
-			name := filepath.Join(root, "Note.md")
-			require.NoError(t, os.WriteFile(name, []byte("original"), 0600))
-			dir := filepath.Join(backup, "Note.md")
-			require.NoError(t, os.Mkdir(dir, 0700))
-			dest := filepath.Join(dir, ContentVersion("original"))
-			switch damaged {
-			case "truncated":
-				require.NoError(t, os.WriteFile(dest, []byte("damaged"), 0600))
-			case "directory":
-				require.NoError(t, os.Mkdir(dest, 0700))
-			case "symlink":
-				require.NoError(t, os.Symlink(name, dest))
-			}
-			store, err := NewFS(root, &VersionedOSFS{Fs: afero.NewOsFs(), Root: root, BackupDir: backup})
-			require.NoError(t, err)
-			require.Error(t, store.WriteNote("Note.md", "replacement", ContentVersion("original")))
-			require.Error(t, store.DeleteNote("Note.md", ContentVersion("original")))
-			data, err := os.ReadFile(name)
-			require.NoError(t, err)
-			require.Equal(t, "original", string(data))
-		})
-	}
-}
-
-func TestVersionedBackupRejectsLinkedAncestorEvenWhenLeafExists(t *testing.T) {
-	root, backup, elsewhere := t.TempDir(), t.TempDir(), t.TempDir()
-	name := filepath.Join(root, "Nested", "Note.md")
-	require.NoError(t, os.MkdirAll(filepath.Dir(name), 0700))
-	require.NoError(t, os.WriteFile(name, []byte("original"), 0600))
-	require.NoError(t, os.Mkdir(filepath.Join(elsewhere, "Note.md"), 0700))
-	require.NoError(t, os.Symlink(elsewhere, filepath.Join(backup, "Nested")))
-	store, err := NewFS(root, &VersionedOSFS{Fs: afero.NewOsFs(), Root: root, BackupDir: backup})
-	require.NoError(t, err)
-	require.Error(t, store.DeleteNote("Nested/Note.md", ContentVersion("original")))
-	note, err := store.ReadNote("Nested/Note.md")
-	require.NoError(t, err)
-	require.Equal(t, "original", note.Content)
 }

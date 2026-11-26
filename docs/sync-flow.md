@@ -84,8 +84,9 @@ covers both response headers and body consumption. The native adapter uses
 content hashes and the browser filesystem APIs.
 
 These checks and browser locks do not create an atomic transaction with external
-filesystem writers. Existing server backups and the documented recovery limits
-remain relevant.
+filesystem writers. Historical backups and retention are the responsibility of
+the storage setup; the app retains only pending-operation recovery state and
+conflict copies.
 
 ## Recovery and migration
 

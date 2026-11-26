@@ -607,7 +607,7 @@ async function runCase(binary, browserType, volatile, empty) {
             env: {
                 ...process.env,
                 HTTP_ADDR: `0.0.0.0:${port}`, APP_URL: url, API_URL: url,
-                NOTES_DIR: notes, NOTES_BACKUP_DIR: path.join(root, 'backups'),
+                NOTES_DIR: notes,
                 TOKENS_DIR: path.join(root, 'tokens'), STORAGE_DIR: path.join(root, 'storage'),
                 LOG_FILE: path.join(root, 'server.log'),
             },
@@ -782,15 +782,12 @@ async function runCase(binary, browserType, volatile, empty) {
                 await syncLocalFileWithServer('/Original.md');
             });
             assert.equal(await fs.readFile(path.join(notes, 'Original.md'), 'utf8'), 'Edited content');
-            const backups = await snapshot(path.join(root, 'backups', 'Original.md'));
-            assert.ok(Object.values(backups).includes('Original content'));
 
             await page.evaluate(async () => {
                 await remove('/Plain.md');
                 await syncFilesWithServer();
             });
             await assert.rejects(fs.stat(path.join(notes, 'Plain.md')), {code: 'ENOENT'});
-            assert.ok(Object.values(await snapshot(path.join(root, 'backups', 'Plain.md'))).includes('Plain text content'));
 
             // A move must send its destination even when it is open in an editor.
             await page.evaluate(async () => {

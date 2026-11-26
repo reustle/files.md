@@ -15,6 +15,11 @@ async function getTemporaryStorageDirHandle() {
     // OPFS requires a secure context (https or localhost), not available on file://
     try {
         const root = await navigator.storage.getDirectory();
+        // Pages projects share an origin, but must not expose another app's cache.
+        if (window.FILES_MD_BROWSER_ONLY) {
+            const namespace = (await NoteStorage.contentVersion(API_URL)).slice(0, 16);
+            return await root.getDirectoryHandle('browser-only-' + namespace, {create: true});
+        }
         // A configured sync server must never receive demo data. Keep its
         // browser mirror separate from any previously seeded demo workspace.
         if (localStorage.getItem('apiUrl')) {

@@ -1,9 +1,10 @@
 // We need our application to work offline, so we install a service worker.
 // Server worker intercept calls to the specified urls and returns cached copies.
 
-// Web folder is our doc root.
+// Resolve assets inside this installation, including GitHub Pages project paths.
 const urlsToCache = [
     '/',
+    '/index.html',
     '/favicon.ico',
     '/favicon.svg',
     '/img/icon.png',
@@ -87,7 +88,9 @@ const urlsToCache = [
 const urlParams = new URLSearchParams(self.location.search);
 const COMMIT_HASH = urlParams.get('v') ? `?v=${urlParams.get('v')}` : '';
 
-const cacheName = `files-md-v${COMMIT_HASH}`;
+const appScope = new URL(self.registration.scope);
+const cachePrefix = `files-md:${appScope.href}:`;
+const cacheName = `${cachePrefix}v${COMMIT_HASH}`;
 
 // Pre-fetch every file in urlsToCache so the app works offline right after the
 // first visit. Without this, *.js files would be requested before SW is ready,
@@ -98,20 +101,20 @@ self.addEventListener('install', event => {
         try {
             cache = await caches.open(cacheName);
         } catch (err) {
-            logError('Failed to open cache:', err);
+            console.error('Failed to open cache:', err);
             return;
         }
 
         for (let url of urlsToCache) {
             // KaTeX fonts are referenced by katex.min.css with no version param,
             // so the cache key must match (no hash appended either).
-            const shouldAddRevisionHash = url !== "/" && url !== 'favicon.ico' && url !== 'favicon.svg' && !url.startsWith('/img/') && !url.endsWith('.woff2');
+            const shouldAddRevisionHash = !['/', '/index.html', '/manifest.json', '/favicon.ico', '/favicon.svg'].includes(url) && !url.startsWith('/img/') && !url.endsWith('.woff2');
             if (shouldAddRevisionHash) {
                 url = url + COMMIT_HASH;
             }
 
             try {
-                await cache.add(url);
+                await cache.add(new URL(url.slice(1), appScope).href);
             } catch (err) {
                 console.error('✗ Failed to cache:', url, err);
             }
@@ -124,15 +127,12 @@ self.addEventListener('install', event => {
 self.addEventListener("activate", (event) => {
     console.log("Service worker is activated");
 
-    event.waitUntil(
-        caches.keys().then((cacheNames) => {
-            return cacheNames.map((cache) => {
-                if (cache !== cacheName) {
-                    caches.delete(cache);
-                }
-            });
-        })
-    );
+    event.waitUntil((async () => {
+        const names = await caches.keys();
+        await Promise.all(names.filter(name => name.startsWith(cachePrefix) && name !== cacheName)
+            .map(name => caches.delete(name)));
+        await self.clients.claim();
+    })());
 });
 
 self.addEventListener("fetch", (event) => {
@@ -141,7 +141,9 @@ self.addEventListener("fetch", (event) => {
     // the other scripts so an offline reload cannot fall back to demo mode;
     // /session and a fresh snapshot still gate permission to edit.
     const requestURL = new URL(event.request.url);
-    if (requestURL.pathname === '/session' || requestURL.pathname.startsWith('/notes/') ||
+    if (requestURL.origin !== appScope.origin || !requestURL.pathname.startsWith(appScope.pathname)) return;
+    const relativePath = requestURL.pathname.slice(appScope.pathname.length);
+    if (relativePath === 'session' || relativePath.startsWith('notes/') ||
         requestURL.searchParams.has('token')) return;
     // Skip non-GET requests and extensions
     if (event.request.method !== 'GET' ||
@@ -175,7 +177,9 @@ async function handleRequest(request) {
         } catch (error) {
             if (i === 2) {
                 console.log(`Using cache`, error);
-                return await caches.match(request);
+                const cache = await caches.open(cacheName);
+                return await cache.match(request) ||
+                    (request.mode === 'navigate' && await cache.match(appScope.href)) || Response.error();
             }
 
             console.warn(`Fetch failed (attempt ${i + 1}), retrying...`, error);

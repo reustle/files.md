@@ -9,7 +9,9 @@
 // server-side deletes from the fslog newer than the watermark.
 
 // User can set his own server apiUrl through localstorage.
-const API_URL = localStorage.getItem('apiUrl') || 'https://api.files.md';
+const API_URL = window.FILES_MD_BROWSER_ONLY
+    ? new URL('.', window.location.href).href.replace(/\/$/, '')
+    : localStorage.getItem('apiUrl') || 'https://api.files.md';
 const SYNC_PROTOCOL_VERSION = window.FILES_MD_LOCAL_SERVER ? '3' : '2';
 const CURRENT_FILE_SYNC_INTERVAL = 1000; // ms, how often to save currently open file
 // Matches server's MaxMediaSize (server/sync/sync.go). Server caps the JSON
@@ -87,7 +89,7 @@ function markSyncDirty() {
 }
 
 function hasLastServerOk() {
-    return localStorage.getItem(LAST_SERVER_OK_KEY) !== null;
+    return !window.FILES_MD_BROWSER_ONLY && localStorage.getItem(LAST_SERVER_OK_KEY) !== null;
 }
 
 // The types of files we have:
@@ -1162,7 +1164,7 @@ async function openFile(path, saveToHistory = true, el = 'editor-textarea') {
         await new Promise(r => setTimeout(r, 50));
     }
 
-    if (window.FILES_MD_LOCAL_SERVER) {
+    if (window.FILES_MD_LOCAL_SERVER || hasSelectedDiskFolder()) {
         const other = el === 'editor2-textarea' ? window.editor : window.editor2;
         if (other?.path === path) {
             // One editable buffer per note: independent split-pane buffers
@@ -1363,7 +1365,8 @@ async function persistEditorBuffer(switchAwayEditor = false, token) {
 
     const savingEditor = currentEditor;
     const savingPath = savingEditor.path;
-    const getSavingContent = () => window.FILES_MD_LOCAL_SERVER ? noteEditorContent(savingEditor) : getCurrentContent();
+    const getSavingContent = () => window.FILES_MD_LOCAL_SERVER || hasSelectedDiskFolder()
+        ? noteEditorContent(savingEditor) : getCurrentContent();
 
     // Skip sync if we don't have a saved dir
     const savedDirHandle = await getRootDirHandle();

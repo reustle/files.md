@@ -56,7 +56,9 @@ function disconnectedWorkspaceMessage() {
             ? 'Open a folder on this device, or connect using your notes server’s access link.'
             : 'Choose a folder to open your Markdown notes and start writing.';
     }
-    return 'Open your notes server’s access link to connect this browser.';
+    return window.FILES_MD_BROWSER_ONLY
+        ? 'This browser cannot open folders directly. Use a browser with folder access, such as Chrome or Edge.'
+        : 'Open your notes server’s access link to connect this browser.';
 }
 
 function allowWorkspaceAction() {
@@ -83,7 +85,7 @@ async function init() {
     // Authorize if we have one-time token in URL.
     const urlParams = new URLSearchParams(window.location.search);
     const oneTimeToken = urlParams.get('token');
-    if (oneTimeToken) {
+    if (oneTimeToken && !window.FILES_MD_BROWSER_ONLY) {
         try {
             // Exchange one-time token for permanent token
             const response = await fetch(`${API_URL}/issuePermanentToken`, {
@@ -554,7 +556,7 @@ function showToast(msg, ms = 1500) {
 
 function initDB() {
     return new Promise((resolve, reject) => {
-        const request = indexedDB.open('files', 1);
+        const request = indexedDB.open(window.FILES_MD_BROWSER_ONLY ? 'files:' + API_URL : 'files', 1);
         request.onerror = () => reject(request.error);
         request.onsuccess = () => resolve(request.result);
         request.onupgradeneeded = () => {
@@ -815,6 +817,7 @@ function goForward() {
 // Returns { json, error }. On success, error is null. On HTTP error,
 // json is null and error is a "<status> <statusText>: <body>" string.
 async function post(endpoint, data) {
+    if (window.FILES_MD_BROWSER_ONLY) return {json: null, error: 'Server sync is disabled in the browser-only build'};
     let response;
     try {
         response = await fetch(`${API_URL}/${endpoint}`, {
@@ -913,7 +916,7 @@ async function logf(prefix, color, args) {
 
     // Diagnostics must not create or append to notes in a connected workspace.
     // In particular, upstream's Markdown log would sync itself recursively.
-    if (window.FILES_MD_LOCAL_SERVER) return;
+    if (window.FILES_MD_LOCAL_SERVER || window.FILES_MD_BROWSER_ONLY || hasSelectedDiskFolder()) return;
 
     // File logging with full timestamp
     const day = date.getDate().toString().padStart(2, '0');

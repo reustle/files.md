@@ -92,7 +92,7 @@ async function writeIfContentIsDifferent(path, content, {stageDraft = true} = {}
         throw new Error('Invalid file name');
     }
 
-    if (!await isContentEqual(path, content, !window.FILES_MD_LOCAL_SERVER)) {
+    if (!await isContentEqual(path, content, !(window.FILES_MD_LOCAL_SERVER || hasSelectedDiskFolder()))) {
         // TODO what if we're syncing first time and already have changes?
         log('Hashes do not match, writing file...', path);
         const writable = await fileHandle.createWritable();

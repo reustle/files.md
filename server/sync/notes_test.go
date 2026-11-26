@@ -20,8 +20,8 @@ import (
 
 func notesFixture(t *testing.T) (string, *fs.FS, func(notesRequest) (int, notesResponse)) {
 	t.Helper()
-	root, backups := t.TempDir(), t.TempDir()
-	store, err := fs.NewFS(root, &fs.VersionedOSFS{Fs: afero.NewOsFs(), Root: root, BackupDir: backups})
+	root := t.TempDir()
+	store, err := fs.NewFS(root, &fs.DurableOSFS{Fs: afero.NewOsFs(), Root: root})
 	require.NoError(t, err)
 	old := fs.NewUserFS
 	fs.NewUserFS = func(int64) (*fs.FS, error) { return store, nil }
@@ -119,8 +119,8 @@ func TestNotesConflictPreservationFailureDoesNotAcknowledgeOrDelete(t *testing.T
 		},
 		Deletes: []noteChange{{Path: "Source.md", Version: fs.ContentVersion("original")}},
 	}
-	failing, err := fs.NewFS(root, denyConflictDirectoryFS{&fs.VersionedOSFS{
-		Fs: afero.NewOsFs(), Root: root, BackupDir: t.TempDir(),
+	failing, err := fs.NewFS(root, denyConflictDirectoryFS{&fs.DurableOSFS{
+		Fs: afero.NewOsFs(), Root: root,
 	}})
 	require.NoError(t, err)
 	fs.NewUserFS = func(int64) (*fs.FS, error) { return failing, nil }
@@ -271,7 +271,7 @@ func TestNotesInterruptedMoveCanBeRetriedWithoutLosingSource(t *testing.T) {
 		}
 		return nil
 	}}
-	store, err := fs.NewFS(root, &fs.VersionedOSFS{Fs: backend, Root: root, BackupDir: t.TempDir()})
+	store, err := fs.NewFS(root, &fs.DurableOSFS{Fs: backend, Root: root})
 	require.NoError(t, err)
 	fs.NewUserFS = func(int64) (*fs.FS, error) { return store, nil }
 	request := notesRequest{
@@ -303,7 +303,7 @@ func TestNotesMoveRechecksAllContentsBeforeAnyDeletion(t *testing.T) {
 			backend := afterNoteRenameFS{Fs: afero.NewOsFs(), after: func(string) error {
 				return os.WriteFile(filepath.Join(root, changed), []byte("external edit"), 0600)
 			}}
-			store, err := fs.NewFS(root, &fs.VersionedOSFS{Fs: backend, Root: root, BackupDir: t.TempDir()})
+			store, err := fs.NewFS(root, &fs.DurableOSFS{Fs: backend, Root: root})
 			require.NoError(t, err)
 			fs.NewUserFS = func(int64) (*fs.FS, error) { return store, nil }
 			code, _ := call(notesRequest{
@@ -347,7 +347,7 @@ func TestNotesRetryRequiresDurableDestinationBeforeDeletingSource(t *testing.T) 
 				require.NoError(t, store.WriteNote(name, "valuable", ""))
 			}
 			backend := failConfirmSyncFS{Fs: afero.NewOsFs(), name: filepath.Join(root, failAt)}
-			store, err := fs.NewFS(root, &fs.VersionedOSFS{Fs: backend, Root: root, BackupDir: t.TempDir()})
+			store, err := fs.NewFS(root, &fs.DurableOSFS{Fs: backend, Root: root})
 			require.NoError(t, err)
 			fs.NewUserFS = func(int64) (*fs.FS, error) { return store, nil }
 			code, _ := call(notesRequest{

@@ -149,7 +149,7 @@ func SyncNotes(w http.ResponseWriter, r *http.Request) {
 		// deletions. Recheck every destination and source after all writes, so a
 		// concurrent external edit or failed destination durability check cannot
 		// turn a move into a source-only deletion. Other programs do not share our
-		// lock, so backups remain essential for the final filesystem race window.
+		// lock; storage-level backups cover the final filesystem race window.
 		if len(request.Deletes) > 0 {
 			for _, change := range request.Writes {
 				if err := store.CheckNoteVersion(change.Path, fs.ContentVersion(change.Content)); err != nil {

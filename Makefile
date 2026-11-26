@@ -1,4 +1,11 @@
 .PHONY: server docker_build docker_run compose_up compose_down
+.PHONY: pages pages-check
+
+pages: # generate the browser-folder-only GitHub Pages site in docs/
+	python3 scripts/build-pages.py
+
+pages-check: # verify generated files match web/ and the exporter
+	python3 scripts/build-pages.py --check
 
 server:
 	go run ./cmd/server

@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#F8F8F7" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)">
+    <title>Files.md</title>
+    <link rel="icon" href="favicon.ico" sizes="48x48">
+    <link rel="icon" href="favicon.svg" sizes="any" type="image/svg+xml">
+    <link rel="manifest" href="manifest.json">
+    <link href="app.css?v=bac14e4b68c3213b" rel="stylesheet">
+    <link href="lib/normalize.css?v=bac14e4b68c3213b" rel="stylesheet">
+    <link href="lib/sidebar.css?v=bac14e4b68c3213b" rel="stylesheet">
+    <link href="lib/codemirror.css?v=bac14e4b68c3213b" rel="stylesheet">
+    <link href="lib/hypermd.css?v=bac14e4b68c3213b" rel="stylesheet">
+    <link href="lib/theme-brutal.css?v=bac14e4b68c3213b" rel="stylesheet">
+    <link href="lib/theme-brutal-dark.css?v=bac14e4b68c3213b" rel="stylesheet">
+    <link href="lib/latex/katex.min.css?v=bac14e4b68c3213b" rel="stylesheet">
+    <script src="lib/latex/katex.min.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/sidebar.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/codemirror.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/core.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/markdown.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/hypermd.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/keymap.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/click.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/hide-token.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/fold.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/fold-image.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/fold-link.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/fold-code.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/latex/fold-math.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/hypermd-mermaid.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/table.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/autocomplete-link.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/show-hint.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/autoscroll.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/codemirror-go.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/codemirror-python.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/codemirror-javascript.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/codemirror-php.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/codemirror-shell.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/similarity.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/emoji.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/fs.js?v=bac14e4b68c3213b"></script>
+    <script src="lib/md.js?v=bac14e4b68c3213b"></script>
+    <script src="welcome.js?v=bac14e4b68c3213b"></script>
+    <script src="server-config.js?v=bac14e4b68c3213b"></script>
+    <script src="note-model.js?v=bac14e4b68c3213b"></script>
+    <script src="note-coordinator.js?v=bac14e4b68c3213b"></script>
+    <script src="note-storage.js?v=bac14e4b68c3213b"></script>
+    <script src="files.js?v=bac14e4b68c3213b"></script>
+    <script src="local-sync.js?v=bac14e4b68c3213b"></script>
+    <script src="native-drafts.js?v=bac14e4b68c3213b"></script>
+    <script src="note-workspace.js?v=bac14e4b68c3213b"></script>
+    <!-- mermaid.min.js is lazy-loaded on first ```mermaid encounter -->
+</head>
+<body>
+
+<div id="open-sidebar" onclick="toggleSidebar()" style="display: none"></div>
+<div id="sidebar">
+    <div class="resize"
+         role="separator"
+         tabindex="0"
+         aria-label="Resize sidebar with mouse"
+         aria-orientation="vertical">
+        <button id="close-sidebar" data-tooltip="Close sidebar (⌘~)" aria-label="Close sidebar (⌘~)" onclick="toggleSidebar()">×</button>
+    </div>
+    <div id="toolbar">
+        <button id="new-file" disabled data-tooltip="New File (⌘N)" aria-label="New File (⌘N)" onclick="newFile()">
+            <svg width="22" height="22" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-width="10" stroke-linejoin="round" transform="matrix(1, 0, 0, -1, 0, 0)">
+                <path d="M208,36H48A12.01375,12.01375,0,0,0,36,48V208a12.01375,12.01375,0,0,0,12,12H156.68652a11.92174,11.92174,0,0,0,8.48536-3.51465l51.31347-51.31347A11.92174,11.92174,0,0,0,220,156.68652V48A12.01375,12.01375,0,0,0,208,36ZM164,206.34277V163.99219h42.35107Zm48-50.35058H160a3.99988,3.99988,0,0,0-4,4V212H48a4.00458,4.00458,0,0,1-4-4V48a4.00458,4.00458,0,0,1,4-4H208a4.00458,4.00458,0,0,1,4,4Z"></path>
+                <path d="M120 88v64M88 120h64" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linecap="round"/>
+            </svg>
+        </button>
+        <button id="new-folder" disabled data-tooltip="New Folder (⌘⇧N)" aria-label="New Folder (⌘⇧N)" onclick="newFolder()">
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" viewBox="0 0 32 32">
+                <path stroke-linecap="round" stroke-width="2" d="M28 11v13a2 2 0 01-2 2H6a2 2 0 01-2-2V8a2 2 0 012-2h6c3 0 3 3 5 3h9.003C27.108 9 28 9.895 28 11z"/>
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M16 21v-8M12 17h8"/>
+            </svg>
+        </button>
+        <button id="open-folder-btn" data-tooltip="Open folder" aria-label="Open folder" onclick="openDir()">
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" viewBox="0 0 32 32">
+                <path stroke-linecap="round" stroke-width="2" d="M28 11v13a2 2 0 01-2 2H6a2 2 0 01-2-2V8a2 2 0 012-2h6c3 0 3 3 5 3h9.003C27.108 9 28 9.895 28 11z"/>
+            </svg>
+        </button>
+    </div>
+    <div id="workspace-path" title="Notes">Notes</div>
+    <div id="tree">
+    </div>
+
+</div>
+
+<div id="content">
+    <div id="editor-container" style="display: none">
+        <textarea id="editor-textarea" style="display: none"></textarea>
+    </div>
+    <div id="editor2-container" style="display: none">
+        <textarea id="editor2-textarea" style="display: none"></textarea>
+        <div id="nav-buttons">
+        <button id="go-backward" class="nav-button" onclick="goBack()" data-tooltip="Go Back (⌘[)" aria-label="Go Back (⌘[)">
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" fill="none" viewBox="0 0 32 32">
+                <path  stroke-linecap="round" stroke-width="2.5" d="M6 16h21"/>
+                <path  stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M13 8l-8 8 8 8"/>
+            </svg>
+        </button>
+        <button id="go-forward" class="nav-button" onclick="goForward()" data-tooltip="Go Forward (⌘])" aria-label="Go Forward (⌘])">
+            <svg xmlns="http://www.w3.org/2000/svg" width="23" height="23" fill="none" viewBox="0 0 32 32">
+                <path  stroke-linecap="round" stroke-width="2.5" d="M5 16h21"/>
+                <path  stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M19 8l8 8-8 8"/>
+            </svg>
+        </button>
+            <button id="close-editor2" onclick="hideEditor2()" data-tooltip="Close (Esc)" aria-label="Close split view">×</button>
+        </div>
+    </div>
+    <div id="notes-empty" hidden>
+        <svg class="empty-folder-icon" width="48" height="48" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.25" d="M28 11v13a2 2 0 01-2 2H6a2 2 0 01-2-2V8a2 2 0 012-2h6c3 0 3 3 5 3h9a2 2 0 012 2z"/>
+        </svg>
+        <h1 id="notes-empty-title">Open your notes</h1>
+        <p id="notes-empty-message" hidden>Create your first note in this folder.</p>
+        <div id="notes-empty-notice"></div>
+        <button id="connect-notes-folder" type="button" hidden onclick="openDir()">Open folder</button>
+        <button id="create-first-note" type="button" hidden disabled onclick="newFile()">Create note</button>
+    </div>
+</div>
+
+<div id="search" style="display: none;">
+    <form autocomplete="off">
+        <input type="text" id="search-input" placeholder="Go to file..." oninput="searchModal.search()">
+    </form>
+    <ul id="search-results"></ul>
+</div>
+<div id="move" style="display: none;">
+    <form autocomplete="off">
+        <input type="text" id="move-input" placeholder="Move to folder..." oninput="moveModal.suggestMove()">
+    </form>
+    <ul id="move-results"></ul>
+</div>
+<div id="connection-notice" role="status" hidden></div>
+<div id="sync-status" style="display: none"></div>
+<script src="editor.js?v=bac14e4b68c3213b"></script>
+<script src="app.js?v=bac14e4b68c3213b"></script>
+<script src="modals.js?v=bac14e4b68c3213b"></script>
+<script>
+    window.COMMIT_HASH = '?v=bac14e4b68c3213b';
+    log('Current version:', window.COMMIT_HASH);
+
+    // Allow offline mode.
+    navigator.serviceWorker?.register('offline.js?v=bac14e4b68c3213b')
+        .then(() => log('Service Worker registered'))
+        .catch(() => logError('Service Worker registration failed'));
+
+    window.currentEditor = null;
+    editor = initEditor(document.getElementById("editor-textarea"));
+    init();
+    currentEditor = editor;
+
+    editor2 = initEditor(document.getElementById("editor2-textarea"));
+</script>
+</body>
+</html>

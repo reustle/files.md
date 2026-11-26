@@ -8,7 +8,6 @@ Configure these environment variables:
 | Variable | Purpose |
 | --- | --- |
 | `NOTES_DIR` | Existing notes directory, used directly rather than a user subdirectory |
-| `NOTES_BACKUP_DIR` | Backup directory outside `NOTES_DIR` |
 | `APP_URL`, `API_URL` | Browser-facing URL, including scheme and port |
 | `HTTP_ADDR` | HTTP listening address; set `0.0.0.0:8080` for remote development/testing |
 | `TOKENS_DIR` | Private directory for persistent login tokens |
@@ -94,27 +93,24 @@ list that could look like deletions. If the configured root directory disappears
 or is replaced while the server is running, requests fail until the intended
 root is restored or the server is deliberately restarted.
 
-Before overwriting or deleting an existing file, the local server preserves its
-previous content under `NOTES_BACKUP_DIR/<relative-path>/<sha256>`. A backup
-failure blocks that mutation. These content versions have no automatic expiry.
-They cover changes made through this server; changes from other programs need
-their own backup mechanism (for example, Syncthing versioning for changes
-received from other devices). Writes are staged beside the note and renamed
-atomically, so readers do not see truncated contents. Version checks and backups
-reduce conflicts with other writers, but unrelated programs do not participate
-in a shared filesystem transaction. Power-loss durability also depends on the
-operating system, filesystem, and storage hardware; this is not a substitute for
-an independent backup of the notes directory.
+Writes are staged beside the note, flushed to disk, and renamed atomically;
+changed directory entries are flushed before success is acknowledged. Readers
+do not see truncated contents. Version checks reduce conflicts, but unrelated
+programs do not participate in a shared filesystem transaction. Power-loss
+durability also depends on the operating system, filesystem, and storage hardware.
 
-To recover a browser conflict, open the preserved Markdown note under
-`Conflicts/` and copy the wanted content into a new note. To recover an earlier
-server version or an explicitly deleted note, locate
-`NOTES_BACKUP_DIR/<relative-note-path>/<sha256>`: each version is the complete
-plain Markdown content, despite its extensionless name. Copy the chosen version
-into `NOTES_DIR` under a new, unused `.md` filename, then reconcile it in the app.
-Using a new filename keeps the current note available while you compare versions.
-These backups cover server mutations; use an independent backup/versioning tool
-for edits and deletions made by other programs.
+Historical backups and retention belong to your storage setup, such as a Git
+backup workflow or configured Syncthing versioning. Files.md does not keep a
+version archive. Browser draft journals and conflict copies protect work in
+progress; they are not historical backups. To recover a browser conflict, open
+the preserved note under `Conflicts/` and copy the wanted content into a new note.
+Use your storage setup to recover older versions or explicitly deleted notes.
+
+`NOTES_BACKUP_DIR` is no longer used and can be removed from existing launch
+configuration. Existing backup directories are left untouched. Their files under
+`<relative-note-path>/<sha256>` still contain complete previous note contents;
+copy a chosen version into the notes directory under a new, unused `.md` filename
+to recover it.
 
 Run the regression checks from the repository root:
 

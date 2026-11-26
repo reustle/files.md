@@ -7,11 +7,13 @@ files remain ordinary editable notes.
 
 The standalone server watches the notes directory for external changes, pushes
 updates to the browser, and saves edits with content-version checks, atomic
-writes, and recoverable backups. Browser drafts survive reloads and interrupted
-connections. File deletion requires an explicit action.
+writes, and preservation of conflicting edits. Browser drafts survive reloads and interrupted
+connections. File deletion requires an explicit action. Historical backups and
+version retention belong to your storage setup.
 
-- [Run the local notes server and recover backups](cmd/local-server/README.md)
+- [Run the local notes server and configure storage](cmd/local-server/README.md)
 - [Run the safety tests](docs/e2e-tests.md)
+- [Publish the browser-only build on GitHub Pages](docs/github-pages.md) (`make pages`)
 - [License](LICENSE)
 
 The directory label above the file tree identifies the active workspace. Open a

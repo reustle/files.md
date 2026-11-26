@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/spf13/afero"
 	"github.com/zakirullin/files.md/server/config"
@@ -15,9 +14,8 @@ import (
 
 func main() {
 	notes := os.Getenv("NOTES_DIR")
-	backups := os.Getenv("NOTES_BACKUP_DIR")
-	if notes == "" || backups == "" {
-		panic("NOTES_DIR and NOTES_BACKUP_DIR are required")
+	if notes == "" {
+		panic("NOTES_DIR is required")
 	}
 	var err error
 	notes, err = filepath.EvalSymlinks(notes)
@@ -28,21 +26,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	if err := os.MkdirAll(backups, 0700); err != nil {
-		panic(err)
-	}
-	backups, err = filepath.EvalSymlinks(backups)
-	if err != nil {
-		panic(err)
-	}
-	backups, err = filepath.Abs(backups)
-	if err != nil {
-		panic(err)
-	}
-	if backups == notes || strings.HasPrefix(backups, notes+string(os.PathSeparator)) {
-		panic("Backups must be outside the notes folder")
-	}
-	backend := &fs.VersionedOSFS{Fs: afero.NewOsFs(), Root: notes, BackupDir: backups}
+	backend := &fs.DurableOSFS{Fs: afero.NewOsFs(), Root: notes}
 	rootInfo, err := os.Stat(notes)
 	if err != nil || !rootInfo.IsDir() {
 		panic("NOTES_DIR must be an existing directory")

@@ -57,9 +57,6 @@ module.exports = async function verifyArchiveSafety(page, notes) {
         await syncFilesWithServer();
     });
     await assert.rejects(fs.stat(path.join(notes, 'archive/Archive immediately.md')), {code: 'ENOENT'});
-    const backupDir = path.join(path.dirname(notes), 'backups/archive/Archive immediately.md');
-    const backups = await Promise.all((await fs.readdir(backupDir)).map(name => fs.readFile(path.join(backupDir, name), 'utf8')));
-    assert.ok(backups.includes('Last keystrokes before archive'));
 
     await page.evaluate(async () => {
         await write('/Moving folder/Unsaved.md', 'Old mirror');

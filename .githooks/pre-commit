@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+# Export the source that will actually be committed.
+if git diff --cached --quiet -- web/ scripts/build-pages.py; then
+    exit 0
+fi
+if ! git diff --quiet -- web/ scripts/build-pages.py ||
+   [ -n "$(git ls-files --others --exclude-standard -- web/)" ]; then
+    echo 'Stage or stash the remaining frontend changes before building docs/.' >&2
+    exit 1
+fi
+
+python3 scripts/build-pages.py --stage

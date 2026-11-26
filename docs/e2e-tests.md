@@ -3,7 +3,7 @@
 ## Local notes safety suite
 
 Use this suite for the standalone local notes server. It builds its own server
-and uses disposable workspaces, backups, tokens, and ports. No `.env`, Telegram
+and uses disposable workspaces, tokens, and ports. No `.env`, Telegram
 account, or existing notes directory is needed.
 
 ```sh
@@ -17,7 +17,7 @@ npm test
 
 The browser matrix covers Chromium and Firefox, native and in-memory file
 storage, and empty and populated workspaces. Assertions check actual note and
-backup contents on disk, as well as browser state. Failed fixtures and logs are
+conflict-copy contents on disk, as well as browser state. Failed fixtures and logs are
 retained under `/tmp/files-md-safety-*`; successful fixtures are cleaned up.
 Set `BROWSER=chromium` or `BROWSER=firefox` to narrow the matrix.
 
@@ -95,12 +95,13 @@ Always run the full matrix after focused fixes.
   handles with a simulated picker.
 - Tab eviction is modeled by closing without unload; true browser-process and
   machine power-loss durability are not established by these tests.
-- External programs do not share the app's locks. Version checks and backups
+- External programs do not share the app's locks. Version checks
   reduce risks, but do not create a transaction with other filesystem writers.
 - Notes are limited to 5 MB and sync requests to 10 MB. Large-workspace and
   large-offline-batch performance are not covered by this correctness suite.
 - Browser drafts require working browser storage. Clearing site data removes
-  unsynced drafts; backups outside the notes folder remain necessary.
+  unsynced drafts. Historical recovery depends on independently configured
+  storage backups/versioning.
 
 ## Historical upstream specs
 
